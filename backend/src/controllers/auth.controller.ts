@@ -232,6 +232,11 @@ export const login = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
+    if (!user.isActive) {
+      res.status(401).json({ error: 'Account disabled' });
+      return;
+    }
+
     // Check if account is locked
     if (user.lockedUntil && user.lockedUntil > new Date()) {
       const remainingMinutes = Math.ceil((user.lockedUntil.getTime() - Date.now()) / 60000);
@@ -337,6 +342,7 @@ export const cashierPasswordLogin = async (req: Request, res: Response): Promise
     const whereClause: any = {
       role: 'CASHIER',
       passwordHash: { not: '' },
+      isActive: true,
       OR: [
         { lockedUntil: null },
         { lockedUntil: { lte: now } },
@@ -471,8 +477,8 @@ export const getMe = async (req: AuthenticatedRequest, res: Response): Promise<v
       },
     });
 
-    if (!user) {
-      res.status(404).json({ error: 'User account not found.' });
+    if (!user || !user.isActive) {
+      res.status(401).json({ error: 'Account disabled' });
       return;
     }
 
@@ -587,6 +593,7 @@ export const cashierLogin = async (req: Request, res: Response): Promise<void> =
         branchId,
         role: { in: ['CASHIER', 'MANAGER', 'OWNER'] },
         pinCode: { not: null },
+        isActive: true,
       },
     });
 
@@ -727,6 +734,11 @@ export const telegramPhoneLogin = async (req: Request, res: Response): Promise<v
         phone: normalizedPhone || undefined,
         telegramUser: parsed.user,
       });
+      return;
+    }
+
+    if (!user.isActive) {
+      res.status(401).json({ error: 'Account disabled' });
       return;
     }
 

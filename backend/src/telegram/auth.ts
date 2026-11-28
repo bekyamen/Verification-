@@ -28,7 +28,10 @@ export async function getRegisteredUser(fromId: number | bigint | undefined): Pr
   if (!fromId) return null;
   try {
     const user = await prisma.user.findFirst({
-      where: { telegramId: BigInt(fromId) },
+      where: {
+        telegramId: BigInt(fromId),
+        isActive: true,
+      },
       include: {
         organization: {
           include: {
@@ -39,7 +42,7 @@ export async function getRegisteredUser(fromId: number | bigint | undefined): Pr
       },
     });
 
-    if (!user) return null;
+    if (!user || !user.isActive) return null;
 
     let branchId = user.branchId;
     let branchName = user.branch?.name ?? '';

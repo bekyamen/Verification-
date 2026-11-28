@@ -122,11 +122,16 @@ export const miniappAuth = async (req: Request, res: Response): Promise<void> =>
       where: { telegramId },
       select: {
         id: true, role: true, organizationId: true, branchId: true,
-        fullName: true, phone: true,
+        fullName: true, phone: true, isActive: true,
       },
     });
 
     if (linked) {
+      if (!linked.isActive) {
+        res.status(401).json({ error: 'Account disabled' });
+        return;
+      }
+
       // Return a 7-day JWT so the Mini App stays logged in
       const payload: JwtPayload = {
         userId: linked.id,
@@ -269,13 +274,14 @@ export const miniappMe = async (req: AuthenticatedRequest, res: Response): Promi
       select: {
         id: true, fullName: true, phone: true, role: true,
         branchId: true, organizationId: true, telegramId: true,
+        isActive: true,
         organization: { select: { name: true } },
         branch: { select: { id: true, name: true } },
         _count: { select: { createdAccounts: true } },
       },
     });
 
-    if (!user) { res.status(404).json({ error: 'User not found' }); return; }
+    if (!user || !user.isActive) { res.status(401).json({ error: 'Account disabled' }); return; }
 
     const accountCount = await prisma.bankSettlementAccount.count({
       where: { organizationId: user.organizationId },
