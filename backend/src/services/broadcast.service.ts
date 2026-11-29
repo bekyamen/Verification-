@@ -5,6 +5,7 @@ import {
   saveBroadcastRecord,
   getBroadcastRecord,
   listBroadcastRecords,
+  deleteBroadcastRecord,
   StoredBroadcast,
   StoredBroadcastRecipient,
 } from './broadcast.store';
@@ -58,6 +59,18 @@ export interface EditBroadcastResult {
   recipients: BroadcastRecipient[];
   formattedMessage: string;
   broadcast: StoredBroadcast;
+}
+
+export interface DeleteBroadcastOptions {
+  customApi?: Api; // For dependency injection / testing
+}
+
+export interface DeleteBroadcastResult {
+  success: boolean;
+  broadcastId: string;
+  totalRecipients: number;
+  deletedCount: number;
+  failedCount: number;
 }
 
 /**
@@ -456,4 +469,69 @@ export function getBroadcastsList(organizationId?: string): StoredBroadcast[] {
  */
 export function getBroadcastById(id: string): StoredBroadcast | undefined {
   return getBroadcastRecord(id);
+}
+
+/**
+ * Deletes a broadcast announcement from Telegram bot across all recipient chats,
+ * and removes the broadcast record from storage.
+ */
+export async function deleteBroadcast(
+  broadcastId: string,
+  opts?: DeleteBroadcastOptions
+): Promise<DeleteBroadcastResult> {
+  const broadcast = getBroadcastRecord(broadcastId);
+  if (!broadcast) {
+    throw new Error('Broadcast announcement not found.');
+  }
+
+  // Initialize Telegram API
+  let api = opts?.customApi;
+  if (!api) {
+    const token = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+    if (!token) {
+      throw new Error('TELEGRAM_BOT_TOKEN is not configured on server.');
+    }
+    api = new Api(token);
+  }
+
+  let deletedCount = 0;
+  let failedCount = 0;
+
+  for (const recipient of broadcast.recipients) {
+    if (!recipient.chatId || !recipient.messageId) {
+      failedCount++;
+      continue;
+    }
+
+    try {
+      await api.deleteMessage(recipient.chatId, recipient.messageId);
+      logger.info(`[broadcast-delete] ✅ Broadcast deleted from chat ${recipient.chatId} (msg: ${recipient.messageId}) for ${recipient.fullName}`);
+      deletedCount++;
+    } catch (err: any) {
+      // If the message was already deleted or not found, that's fine
+      const msg = err.message || '';
+      if (
+        msg.includes('message to delete not found') ||
+        msg.includes("message can't be deleted") ||
+        msg.includes('message not found')
+      ) {
+        logger.info(`[broadcast-delete] ℹ️ Message already deleted or not found in chat ${recipient.chatId}: ${msg}`);
+        deletedCount++;
+      } else {
+        logger.warn(`[broadcast-delete] ❌ Failed to delete message in chat ${recipient.chatId}: ${msg}`);
+        failedCount++;
+      }
+    }
+  }
+
+  // Remove the broadcast record from persistent storage
+  deleteBroadcastRecord(broadcastId);
+
+  return {
+    success: true,
+    broadcastId,
+    totalRecipients: broadcast.recipients.length,
+    deletedCount,
+    failedCount,
+  };
 }

@@ -7,10 +7,12 @@ import {
   formatEditedBroadcastMessage,
   sendBroadcast,
   editBroadcast,
+  deleteBroadcast,
 } from '../src/services/broadcast.service';
 import {
   saveBroadcastRecord,
   getBroadcastRecord,
+  deleteBroadcastRecord,
   resetBroadcastStoreForTesting,
 } from '../src/services/broadcast.store';
 
@@ -150,6 +152,57 @@ describe('Owner Broadcast Feature', () => {
       const updatedRecord = getBroadcastRecord(broadcastId);
       assert.equal(updatedRecord?.message, 'Corrected announcement message');
       assert.equal(updatedRecord?.editCount, 1);
+    });
+
+    it('deletes an existing broadcast across Telegram recipients and removes from store', async () => {
+      resetBroadcastStoreForTesting();
+
+      // Seed a stored broadcast
+      const broadcastId = 'bc_test_delete_123';
+      saveBroadcastRecord({
+        id: broadcastId,
+        message: 'Announcement to be deleted',
+        targetAudience: 'ALL',
+        senderName: 'Admin Owner',
+        senderRole: 'OWNER',
+        orgName: 'Test Org',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        editCount: 0,
+        totalTargeted: 2,
+        sentCount: 2,
+        failedCount: 0,
+        recipients: [
+          { userId: 'u1', fullName: 'Cashier 1', role: 'CASHIER', chatId: '1001', messageId: 601, success: true },
+          { userId: 'u2', fullName: 'Cashier 2', role: 'CASHIER', chatId: '1002', messageId: 602, success: true },
+        ],
+      });
+
+      const deletedMessages: { chatId: string; messageId: number }[] = [];
+
+      const mockApi = {
+        deleteMessage: async (chatId: string, messageId: number) => {
+          deletedMessages.push({ chatId, messageId });
+          return true;
+        },
+      } as any;
+
+      const deleteResult = await deleteBroadcast(broadcastId, {
+        customApi: mockApi,
+      });
+
+      assert.equal(deleteResult.success, true);
+      assert.equal(deleteResult.deletedCount, 2);
+      assert.equal(deleteResult.failedCount, 0);
+      assert.equal(deletedMessages.length, 2);
+      assert.equal(deletedMessages[0].chatId, '1001');
+      assert.equal(deletedMessages[0].messageId, 601);
+      assert.equal(deletedMessages[1].chatId, '1002');
+      assert.equal(deletedMessages[1].messageId, 602);
+
+      // Verify removed from store
+      const recordAfterDelete = getBroadcastRecord(broadcastId);
+      assert.equal(recordAfterDelete, undefined);
     });
 
     it('validates role restrictions: only OWNER is allowed to broadcast or edit', () => {

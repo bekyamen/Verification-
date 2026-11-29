@@ -6,6 +6,7 @@ import logger from '../utils/logger';
 import {
   sendBroadcast,
   editBroadcast,
+  deleteBroadcast,
   getBroadcastsList,
   getBroadcastById,
 } from '../services/broadcast.service';
@@ -43,9 +44,11 @@ async function authenticateOwner(req: Request): Promise<{ id: string; fullName: 
     }
   }
 
-  const { phone, pinCode, password } = req.body;
+  const phone = req.body?.phone || req.query?.phone;
+  const pinCode = req.body?.pinCode || req.query?.pinCode || req.query?.pin;
+  const password = req.body?.password || req.query?.password;
   if (phone && (pinCode || password)) {
-    const normalized = normalizePhone(phone);
+    const normalized = normalizePhone(String(phone));
     const user = await prisma.user.findUnique({
       where: { phone: normalized },
       select: { id: true, fullName: true, role: true, organizationId: true, passwordHash: true },
@@ -214,5 +217,48 @@ export const getBroadcasts = async (req: Request, res: Response): Promise<void> 
   } catch (error: any) {
     logger.error(`[broadcast] Error in getBroadcasts: ${error.message}`);
     res.status(500).json({ error: error.message || 'Internal server error fetching broadcasts.' });
+  }
+};
+
+/**
+ * DELETE /api/admin/broadcasts/:id
+ * Deletes a broadcast announcement from Telegram bot across all recipient chats and removes it from store.
+ */
+export const deleteBroadcastAnnouncement = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+
+    if (!id || typeof id !== 'string') {
+      res.status(400).json({ error: 'Broadcast ID is required.' });
+      return;
+    }
+
+    const sender = await authenticateOwner(req);
+    if (!sender) {
+      res.status(401).json({
+        error: 'Authentication required. Please sign in as Owner or provide Owner phone and PIN.',
+      });
+      return;
+    }
+
+    // Strictly enforce: Only an OWNER can delete broadcast
+    if (sender.role !== 'OWNER') {
+      res.status(403).json({
+        error: 'Forbidden: Only an OWNER can delete broadcast announcements.',
+      });
+      return;
+    }
+
+    const existing = getBroadcastById(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Broadcast announcement not found.' });
+      return;
+    }
+
+    const result = await deleteBroadcast(id);
+    res.status(200).json(result);
+  } catch (error: any) {
+    logger.error(`[broadcast] Error in deleteBroadcastAnnouncement: ${error.message}`);
+    res.status(500).json({ error: error.message || 'Internal server error while deleting broadcast.' });
   }
 };

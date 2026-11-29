@@ -107,6 +107,17 @@ export function listBroadcastRecords(organizationId?: string): StoredBroadcast[]
   return [...list];
 }
 
+export function deleteBroadcastRecord(id: string): boolean {
+  const list = loadBroadcasts();
+  const idx = list.findIndex((b) => b.id === id);
+  if (idx >= 0) {
+    list.splice(idx, 1);
+    persistBroadcasts();
+    return true;
+  }
+  return false;
+}
+
 export function resetBroadcastStoreForTesting(): void {
   broadcastsCache = [];
 }
