@@ -23,10 +23,9 @@ export const deleteUser = async (req: AuthenticatedRequest, res: Response): Prom
   try {
     const targetId = req.params.id as string;
     const caller = req.user;
-    const isApiKey = Boolean((caller as any)?.isApiKeyAuth);
 
     // Check caller authentication
-    if (!caller || !caller.userId || (!caller.organizationId && !isApiKey)) {
+    if (!caller || !caller.userId || !caller.organizationId) {
       res.status(401).json({ error: 'Please sign in to continue.' });
       return;
     }
@@ -38,7 +37,7 @@ export const deleteUser = async (req: AuthenticatedRequest, res: Response): Prom
     }
 
     // Rule 2: Nobody can delete themselves
-    if (!isApiKey && caller.userId === targetId) {
+    if (caller.userId === targetId) {
       res.status(403).json({ error: 'Nobody can delete themselves.' });
       return;
     }
@@ -58,16 +57,7 @@ export const deleteUser = async (req: AuthenticatedRequest, res: Response): Prom
     });
 
     // Rule 5: 404 for user in another organization or not found / already deleted
-    if (!targetUser || !targetUser.isActive) {
-      res.status(404).json({ error: 'User not found in your organization.' });
-      return;
-    }
-
-    if (isApiKey && !caller.organizationId) {
-      caller.organizationId = targetUser.organizationId;
-    }
-
-    if (!isApiKey && targetUser.organizationId !== caller.organizationId) {
+    if (!targetUser || targetUser.organizationId !== caller.organizationId || !targetUser.isActive) {
       res.status(404).json({ error: 'User not found in your organization.' });
       return;
     }
@@ -82,7 +72,7 @@ export const deleteUser = async (req: AuthenticatedRequest, res: Response): Prom
     if (targetUser.role === 'OWNER') {
       const activeOwnersCount = await prisma.user.count({
         where: {
-          organizationId: targetUser.organizationId,
+          organizationId: caller.organizationId,
           role: 'OWNER',
           isActive: true,
         },
