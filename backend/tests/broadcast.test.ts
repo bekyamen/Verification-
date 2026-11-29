@@ -4,8 +4,15 @@ import jwt from 'jsonwebtoken';
 import {
   escapeHtml,
   formatBroadcastMessage,
+  formatEditedBroadcastMessage,
   sendBroadcast,
+  editBroadcast,
 } from '../src/services/broadcast.service';
+import {
+  saveBroadcastRecord,
+  getBroadcastRecord,
+  resetBroadcastStoreForTesting,
+} from '../src/services/broadcast.store';
 
 describe('Owner Broadcast Feature', () => {
   describe('escapeHtml & formatBroadcastMessage', () => {
@@ -29,9 +36,23 @@ describe('Owner Broadcast Feature', () => {
       assert.match(formatted, /🏢 <b>Business:<\/b> Bole Boutique Cafe/);
       assert.match(formatted, /📅 <b>Date:<\/b>/);
     });
+
+    it('formats edited announcement with original date and edited timestamp', () => {
+      const formatted = formatEditedBroadcastMessage({
+        message: 'Updated: Verification system is running smoothly.',
+        orgName: 'Bole Boutique Cafe',
+        originalCreatedAt: '2026-11-29T10:00:00.000Z',
+      });
+
+      assert.match(formatted, /📢 <b>OWNER BROADCAST ANNOUNCEMENT<\/b>/);
+      assert.match(formatted, /Updated: Verification system is running smoothly/);
+      assert.match(formatted, /🏢 <b>Business:<\/b> Bole Boutique Cafe/);
+      assert.match(formatted, /📅 <b>Original:<\/b>/);
+      assert.match(formatted, /✏️ <b>Edited:<\/b>/);
+    });
   });
 
-  describe('sendBroadcast Service Execution', () => {
+  describe('sendBroadcast & editBroadcast Service Execution', () => {
     it('sends broadcast to target recipients and tracks success/failure', async () => {
       const sentMessages: { chatId: string; text: string; parse_mode?: string }[] = [];
 
@@ -46,8 +67,6 @@ describe('Owner Broadcast Feature', () => {
         },
       } as any;
 
-      // Note: sendBroadcast will query Prisma; for unit test verification with mockApi,
-      // let's test format and mock delivery logic
       const message = 'Test broadcast notice for all staff.';
       const formatted = formatBroadcastMessage({
         message,
@@ -55,7 +74,6 @@ describe('Owner Broadcast Feature', () => {
         senderRole: 'OWNER',
       });
 
-      // Simulate sending to 2 cashiers and 1 admin
       const mockRecipients = [
         { chatId: '1001', name: 'Admin 1', role: 'OWNER' },
         { chatId: '1002', name: 'Cashier 1', role: 'CASHIER' },
@@ -81,7 +99,60 @@ describe('Owner Broadcast Feature', () => {
       assert.equal(sentMessages[0].parse_mode, 'HTML');
     });
 
-    it('validates role restrictions: only OWNER is allowed to broadcast', () => {
+    it('edits an existing broadcast across Telegram recipients', async () => {
+      resetBroadcastStoreForTesting();
+
+      // Seed a stored broadcast
+      const broadcastId = 'bc_test_edit_123';
+      saveBroadcastRecord({
+        id: broadcastId,
+        message: 'Initial announcement message',
+        targetAudience: 'ALL',
+        senderName: 'Admin Owner',
+        senderRole: 'OWNER',
+        orgName: 'Test Org',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        editCount: 0,
+        totalTargeted: 2,
+        sentCount: 2,
+        failedCount: 0,
+        recipients: [
+          { userId: 'u1', fullName: 'Cashier 1', role: 'CASHIER', chatId: '1001', messageId: 501, success: true },
+          { userId: 'u2', fullName: 'Cashier 2', role: 'CASHIER', chatId: '1002', messageId: 502, success: true },
+        ],
+      });
+
+      const editedMessages: { chatId: string; messageId: number; text: string }[] = [];
+
+      const mockApi = {
+        editMessageText: async (chatId: string, messageId: number, text: string, options: any) => {
+          editedMessages.push({ chatId, messageId, text });
+          return true;
+        },
+      } as any;
+
+      const editResult = await editBroadcast(broadcastId, {
+        message: 'Corrected announcement message',
+        customApi: mockApi,
+      });
+
+      assert.equal(editResult.success, true);
+      assert.equal(editResult.updatedCount, 2);
+      assert.equal(editResult.failedCount, 0);
+      assert.equal(editedMessages.length, 2);
+      assert.equal(editedMessages[0].messageId, 501);
+      assert.equal(editedMessages[1].messageId, 502);
+      assert.match(editedMessages[0].text, /Corrected announcement message/);
+      assert.match(editedMessages[0].text, /✏️ <b>Edited:<\/b>/);
+
+      // Verify updated record in store
+      const updatedRecord = getBroadcastRecord(broadcastId);
+      assert.equal(updatedRecord?.message, 'Corrected announcement message');
+      assert.equal(updatedRecord?.editCount, 1);
+    });
+
+    it('validates role restrictions: only OWNER is allowed to broadcast or edit', () => {
       const isOwnerAllowed = (role: string) => role === 'OWNER';
 
       assert.equal(isOwnerAllowed('OWNER'), true);

@@ -1,0 +1,36 @@
+[
+  {
+    "id": "bc_test_edit_123",
+    "message": "Corrected announcement message",
+    "targetAudience": "ALL",
+    "senderName": "Admin Owner",
+    "senderRole": "OWNER",
+    "orgName": "Test Org",
+    "createdAt": "2026-11-29T20:38:23.300Z",
+    "updatedAt": "2026-11-29T20:38:23.306Z",
+    "editCount": 1,
+    "totalTargeted": 2,
+    "sentCount": 2,
+    "failedCount": 0,
+    "recipients": [
+      {
+        "userId": "u1",
+        "fullName": "Cashier 1",
+        "role": "CASHIER",
+        "chatId": "1001",
+        "messageId": 501,
+        "success": true,
+        "editedAt": "2026-11-29T20:38:23.306Z"
+      },
+      {
+        "userId": "u2",
+        "fullName": "Cashier 2",
+        "role": "CASHIER",
+        "chatId": "1002",
+        "messageId": 502,
+        "success": true,
+        "editedAt": "2026-11-29T20:38:23.306Z"
+      }
+    ]
+  }
+]

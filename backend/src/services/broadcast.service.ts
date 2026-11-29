@@ -1,14 +1,23 @@
 import { Api } from 'grammy';
 import prisma from '../utils/prisma';
 import logger from '../utils/logger';
+import {
+  saveBroadcastRecord,
+  getBroadcastRecord,
+  listBroadcastRecords,
+  StoredBroadcast,
+  StoredBroadcastRecipient,
+} from './broadcast.store';
 
 export interface BroadcastRecipient {
   userId: string;
   fullName: string;
   role: string;
   chatId: string;
+  messageId?: number;
   success: boolean;
   error?: string;
+  editedAt?: string;
 }
 
 export interface BroadcastOptions {
@@ -29,6 +38,26 @@ export interface BroadcastResult {
   failedCount: number;
   recipients: BroadcastRecipient[];
   formattedMessage: string;
+  broadcast?: StoredBroadcast;
+}
+
+export interface EditBroadcastOptions {
+  message: string;
+  senderName?: string;
+  senderRole?: string;
+  orgName?: string;
+  customApi?: Api; // For dependency injection / testing
+}
+
+export interface EditBroadcastResult {
+  success: boolean;
+  broadcastId: string;
+  totalRecipients: number;
+  updatedCount: number;
+  failedCount: number;
+  recipients: BroadcastRecipient[];
+  formattedMessage: string;
+  broadcast: StoredBroadcast;
 }
 
 /**
@@ -50,8 +79,9 @@ export function formatBroadcastMessage(opts: {
   senderName?: string;
   senderRole?: string;
   orgName?: string;
+  date?: Date;
 }): string {
-  const now = new Date();
+  const now = opts.date || new Date();
   const timeStr = now.toLocaleDateString('en-US', {
     timeZone: 'Africa/Addis_Ababa',
     weekday: 'short',
@@ -76,16 +106,72 @@ export function formatBroadcastMessage(opts: {
 }
 
 /**
+ * Formats edited broadcast announcement message for Telegram
+ */
+export function formatEditedBroadcastMessage(opts: {
+  message: string;
+  orgName?: string;
+  originalCreatedAt?: string;
+  editedAt?: Date;
+}): string {
+  const editTime = opts.editedAt || new Date();
+  const editTimeStr = editTime.toLocaleDateString('en-US', {
+    timeZone: 'Africa/Addis_Ababa',
+    weekday: 'short',
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  });
+
+  let originalDateStr = '';
+  if (opts.originalCreatedAt) {
+    try {
+      const orig = new Date(opts.originalCreatedAt);
+      originalDateStr = orig.toLocaleDateString('en-US', {
+        timeZone: 'Africa/Addis_Ababa',
+        weekday: 'short',
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true,
+      });
+    } catch {
+      originalDateStr = '';
+    }
+  }
+
+  const orgLine = opts.orgName ? `🏢 <b>Business:</b> ${escapeHtml(opts.orgName)}\n` : '';
+  const dateLine = originalDateStr ? `📅 <b>Original:</b> ${originalDateStr}\n` : '';
+
+  return (
+    `📢 <b>OWNER BROADCAST ANNOUNCEMENT</b>\n` +
+    `━━━━━━━━━━━━━━━━━━━━━━━━━\n\n` +
+    `${escapeHtml(opts.message.trim())}\n\n` +
+    `━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+    orgLine +
+    dateLine +
+    `✏️ <b>Edited:</b> ${editTimeStr}`
+  );
+}
+
+/**
  * Sends a broadcast message from an OWNER to registered staff (admins & cashiers) via Telegram.
  */
 export async function sendBroadcast(opts: BroadcastOptions): Promise<BroadcastResult> {
-  const { senderName, senderRole, message, orgName, targetAudience = 'ALL' } = opts;
+  const { senderId, senderName, senderRole, message, orgName, organizationId, targetAudience = 'ALL' } = opts;
 
+  const now = new Date();
   const formattedMessage = formatBroadcastMessage({
     message,
     senderName,
     senderRole,
     orgName,
+    date: now,
   });
 
   // Determine target roles
@@ -187,12 +273,13 @@ export async function sendBroadcast(opts: BroadcastOptions): Promise<BroadcastRe
 
   for (const recipient of recipientList) {
     try {
-      await api.sendMessage(recipient.chatId, formattedMessage, {
+      const sentMsg = await api.sendMessage(recipient.chatId, formattedMessage, {
         parse_mode: 'HTML',
       });
       logger.info(`[broadcast] ✅ Broadcast message sent to ${recipient.fullName} (${recipient.role}) at chat ${recipient.chatId}`);
       results.push({
         ...recipient,
+        messageId: sentMsg?.message_id,
         success: true,
       });
     } catch (err: any) {
@@ -208,6 +295,35 @@ export async function sendBroadcast(opts: BroadcastOptions): Promise<BroadcastRe
   const sentCount = results.filter((r) => r.success).length;
   const failedCount = results.filter((r) => !r.success).length;
 
+  // Persist broadcast record in store
+  const broadcastRecord: StoredBroadcast = {
+    id: `bc_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+    message: message.trim(),
+    targetAudience,
+    senderId,
+    senderName,
+    senderRole,
+    orgName,
+    organizationId,
+    createdAt: now.toISOString(),
+    updatedAt: now.toISOString(),
+    editCount: 0,
+    totalTargeted: recipientList.length,
+    sentCount,
+    failedCount,
+    recipients: results.map((r) => ({
+      userId: r.userId,
+      fullName: r.fullName,
+      role: r.role,
+      chatId: r.chatId,
+      messageId: r.messageId,
+      success: r.success,
+      error: r.error,
+    })),
+  };
+
+  saveBroadcastRecord(broadcastRecord);
+
   return {
     success: sentCount > 0,
     totalTargeted: recipientList.length,
@@ -215,5 +331,129 @@ export async function sendBroadcast(opts: BroadcastOptions): Promise<BroadcastRe
     failedCount,
     recipients: results,
     formattedMessage,
+    broadcast: broadcastRecord,
   };
+}
+
+/**
+ * Edits an existing broadcast message in-place on Telegram across all recipients.
+ */
+export async function editBroadcast(
+  broadcastId: string,
+  opts: EditBroadcastOptions
+): Promise<EditBroadcastResult> {
+  const broadcast = getBroadcastRecord(broadcastId);
+  if (!broadcast) {
+    throw new Error('Broadcast announcement not found.');
+  }
+
+  const { message, orgName, customApi } = opts;
+  const now = new Date();
+
+  const formattedMessage = formatEditedBroadcastMessage({
+    message,
+    orgName: orgName || broadcast.orgName,
+    originalCreatedAt: broadcast.createdAt,
+    editedAt: now,
+  });
+
+  // Initialize Telegram API
+  let api = customApi;
+  if (!api) {
+    const token = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+    if (!token) {
+      throw new Error('TELEGRAM_BOT_TOKEN is not configured on server.');
+    }
+    api = new Api(token);
+  }
+
+  let updatedCount = 0;
+  let failedCount = 0;
+  const updatedRecipients: BroadcastRecipient[] = [];
+
+  for (const recipient of broadcast.recipients) {
+    if (!recipient.chatId || !recipient.messageId) {
+      failedCount++;
+      updatedRecipients.push({
+        ...recipient,
+        error: 'No Telegram message ID recorded to edit',
+      });
+      continue;
+    }
+
+    try {
+      await api.editMessageText(recipient.chatId, recipient.messageId, formattedMessage, {
+        parse_mode: 'HTML',
+      });
+      logger.info(`[broadcast-edit] ✅ Broadcast edited in chat ${recipient.chatId} (msg: ${recipient.messageId}) for ${recipient.fullName}`);
+      updatedCount++;
+      recipient.editedAt = now.toISOString();
+      recipient.error = undefined;
+      updatedRecipients.push({
+        ...recipient,
+        success: true,
+      });
+    } catch (err: any) {
+      // If text is not modified, Telegram returns error 'message is not modified', which is fine
+      if (err.message && err.message.includes('message is not modified')) {
+        updatedCount++;
+        recipient.editedAt = now.toISOString();
+        updatedRecipients.push({
+          ...recipient,
+          success: true,
+        });
+      } else {
+        logger.warn(`[broadcast-edit] ❌ Failed to edit message in chat ${recipient.chatId}: ${err.message}`);
+        failedCount++;
+        recipient.error = err.message;
+        updatedRecipients.push({
+          ...recipient,
+          success: false,
+          error: err.message,
+        });
+      }
+    }
+  }
+
+  // Update stored broadcast record
+  broadcast.message = message.trim();
+  broadcast.updatedAt = now.toISOString();
+  broadcast.editCount = (broadcast.editCount || 0) + 1;
+  broadcast.recipients = updatedRecipients.map((r) => ({
+    userId: r.userId,
+    fullName: r.fullName,
+    role: r.role,
+    chatId: r.chatId,
+    messageId: r.messageId,
+    success: r.success,
+    error: r.error,
+    editedAt: r.editedAt,
+  }));
+
+  saveBroadcastRecord(broadcast);
+
+  return {
+    success: updatedCount > 0,
+    broadcastId: broadcast.id,
+    totalRecipients: broadcast.recipients.length,
+    updatedCount,
+    failedCount,
+    recipients: updatedRecipients,
+    formattedMessage,
+    broadcast,
+  };
+}
+
+/**
+ * Returns recent broadcasts for admin dashboard.
+ */
+export function getBroadcastsList(organizationId?: string): StoredBroadcast[] {
+  return listBroadcastRecords(organizationId);
+}
+
+/**
+ * Returns a single broadcast record by ID.
+ */
+export function getBroadcastById(id: string): StoredBroadcast | undefined {
+  return getBroadcastRecord(id);
 }
