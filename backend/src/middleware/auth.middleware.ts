@@ -6,28 +6,7 @@ import bcrypt from 'bcryptjs';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret';
 
-export const requireAuth = async (req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> => {
-  // Support API Key auth (for server-to-server and Admin dashboard)
-  const apiKey = req.headers['x-api-key'] as string | undefined;
-  if (apiKey && process.env.CHECK_API_KEY && apiKey === process.env.CHECK_API_KEY) {
-    try {
-      const owner = await prisma.user.findFirst({
-        where: { role: 'OWNER', isActive: true },
-        select: { id: true, role: true, organizationId: true, branchId: true },
-      });
-      if (owner) {
-        req.user = {
-          userId: owner.id,
-          role: owner.role,
-          organizationId: owner.organizationId,
-          branchId: owner.branchId,
-        };
-        next();
-        return;
-      }
-    } catch {}
-  }
-
+export const requireAuth = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
   let token: string | undefined;
 
   const authHeader = req.headers.authorization;
@@ -44,33 +23,7 @@ export const requireAuth = async (req: AuthenticatedRequest, res: Response, next
 
   try {
     const payload = jwt.verify(token, JWT_SECRET) as JwtPayload;
-    if (!payload?.userId) {
-      res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
-      return;
-    }
-
-    const user = await prisma.user.findUnique({
-      where: { id: payload.userId },
-      select: {
-        id: true,
-        isActive: true,
-        role: true,
-        organizationId: true,
-        branchId: true,
-      },
-    });
-
-    if (!user || !user.isActive) {
-      res.status(401).json({ error: 'Account disabled' });
-      return;
-    }
-
-    req.user = {
-      userId: user.id,
-      role: user.role,
-      organizationId: user.organizationId,
-      branchId: user.branchId,
-    };
+    req.user = payload;
     next();
   } catch (error) {
     res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
@@ -114,8 +67,7 @@ export const requireCashierPIN = async (req: AuthenticatedRequest, res: Response
       where: {
         branchId,
         role: { in: ['CASHIER', 'MANAGER', 'OWNER'] },
-        pinCode: { not: null },
-        isActive: true,
+        pinCode: { not: null }
       }
     });
 

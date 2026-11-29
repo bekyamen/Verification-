@@ -3,7 +3,6 @@ import bcrypt from 'bcryptjs';
 import { AuthenticatedRequest } from '../types';
 import prisma from '../utils/prisma';
 import { z } from 'zod';
-import { clearUserContextCache } from '../telegram/bot';
 
 const createCashierSchema = z.object({
   fullName: z.string().trim().min(2, 'Full name must be at least 2 characters'),
@@ -52,7 +51,7 @@ export const listCashiers = async (req: AuthenticatedRequest, res: Response): Pr
     }
 
     const cashiers = await prisma.user.findMany({
-      where: { organizationId, role: 'CASHIER', isActive: true },
+      where: { organizationId, role: 'CASHIER' },
       select: {
         id: true,
         fullName: true,
@@ -345,10 +344,10 @@ export const deleteCashier = async (req: AuthenticatedRequest, res: Response): P
 
     const target = await prisma.user.findUnique({
       where: { id: cashierId },
-      select: { organizationId: true, role: true, telegramId: true, telegramUserId: true, isActive: true },
+      select: { organizationId: true, role: true },
     });
 
-    if (!target || target.organizationId !== organizationId || !target.isActive) {
+    if (!target || target.organizationId !== organizationId) {
       res.status(404).json({ error: 'Cashier not found or access denied.' });
       return;
     }
@@ -357,23 +356,7 @@ export const deleteCashier = async (req: AuthenticatedRequest, res: Response): P
       return;
     }
 
-    await prisma.user.update({
-      where: { id: cashierId },
-      data: {
-        isActive: false,
-        deletedAt: new Date(),
-        telegramId: null,
-        telegramUserId: null,
-      },
-    });
-
-    if (target.telegramId) {
-      clearUserContextCache(target.telegramId);
-    }
-    if (target.telegramUserId) {
-      clearUserContextCache(target.telegramUserId);
-    }
-    clearUserContextCache();
+    await prisma.user.delete({ where: { id: cashierId } });
 
     res.status(200).json({
       message: 'Cashier removed successfully',

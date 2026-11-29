@@ -46,8 +46,6 @@ model User {
   telegramUserId  BigInt?                 @unique @map("telegram_user_id")
   loginAttempts   Int                     @default(0)
   lockedUntil     DateTime?
-  isActive        Boolean                 @default(true)
-  deletedAt       DateTime?
   createdAt       DateTime                @default(now())
   createdAccounts BankSettlementAccount[] @relation("CreatedAccounts")
   updatedAccounts BankSettlementAccount[] @relation("UpdatedAccounts")

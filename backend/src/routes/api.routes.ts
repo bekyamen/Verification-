@@ -20,7 +20,6 @@ import {
   toggleAccountStatus,
 } from '../controllers/accounts.controller';
 import { runStatusProviderProbe, getStatusCapabilities } from '../services/statusProbeService';
-import { deleteUser } from '../controllers/users.controller';
 import prisma from '../utils/prisma';
 
 const router = Router();
@@ -55,13 +54,11 @@ router.get('/health', (_req, res) => {
 router.get('/admin/users', async (_req, res) => {
   try {
     const users = await prisma.user.findMany({
-      where: { isActive: true },
       select: {
         id: true,
         fullName: true,
         phone: true,
         role: true,
-        isActive: true,
         createdAt: true,
       },
       orderBy: { createdAt: 'desc' },
@@ -80,10 +77,6 @@ router.get('/admin/users', async (_req, res) => {
     });
   }
 });
-
-// ── User Management (Delete user / cashier / manager by Owner or Manager) ────
-router.delete('/users/:id', requireAuth, deleteUser);
-router.delete('/admin/users/:id', requireAuth, deleteUser);
 
 // Flexible upload middleware accepting receipt, file, image, images[], or any file field
 const uploadReceiptOrFile = (req: any, res: any, next: any) => {
