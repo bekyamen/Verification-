@@ -20,6 +20,7 @@ import {
   toggleAccountStatus,
 } from '../controllers/accounts.controller';
 import { runStatusProviderProbe, getStatusCapabilities } from '../services/statusProbeService';
+import { broadcastAnnouncement } from '../controllers/broadcast.controller';
 import prisma from '../utils/prisma';
 
 const router = Router();
@@ -77,6 +78,10 @@ router.get('/admin/users', async (_req, res) => {
     });
   }
 });
+
+// ── Owner Broadcast: Send Telegram announcements to registered staff ──────────
+router.post('/admin/broadcast', broadcastAnnouncement);
+router.post('/broadcast', broadcastAnnouncement);
 
 // Flexible upload middleware accepting receipt, file, image, images[], or any file field
 const uploadReceiptOrFile = (req: any, res: any, next: any) => {
