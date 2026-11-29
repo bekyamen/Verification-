@@ -25,7 +25,7 @@ describe('Owner Broadcast Feature', () => {
 
       assert.match(formatted, /📢 <b>OWNER BROADCAST ANNOUNCEMENT<\/b>/);
       assert.match(formatted, /All cashiers must verify CBE and Telebirr receipts/);
-      assert.match(formatted, /👤 <b>From:<\/b> Bereket Terefe \(OWNER\)/);
+      assert.doesNotMatch(formatted, /👤 <b>From:<\/b>/);
       assert.match(formatted, /🏢 <b>Business:<\/b> Bole Boutique Cafe/);
       assert.match(formatted, /📅 <b>Date:<\/b>/);
     });

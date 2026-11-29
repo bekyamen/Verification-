@@ -47,8 +47,8 @@ export function escapeHtml(text: string): string {
  */
 export function formatBroadcastMessage(opts: {
   message: string;
-  senderName: string;
-  senderRole: string;
+  senderName?: string;
+  senderRole?: string;
   orgName?: string;
 }): string {
   const now = new Date();
@@ -70,7 +70,6 @@ export function formatBroadcastMessage(opts: {
     `━━━━━━━━━━━━━━━━━━━━━━━━━\n\n` +
     `${escapeHtml(opts.message.trim())}\n\n` +
     `━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-    `👤 <b>From:</b> ${escapeHtml(opts.senderName)} (${escapeHtml(opts.senderRole)})\n` +
     orgLine +
     `📅 <b>Date:</b> ${timeStr}`
   );
