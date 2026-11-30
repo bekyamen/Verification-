@@ -211,8 +211,41 @@ describe('PayProof Telebirr Verification Service', () => {
       });
 
       assert.strictEqual(result.success, false);
-      assert.strictEqual(result.status, 'WRONG_RECEIVER');
-      assert.match(result.message || '', /Wrong receiver/i);
+      assert.strictEqual(result.status, 'ACCOUNT_NOT_REGISTERED');
+      assert.strictEqual(result.code, 'ACCOUNT_NOT_REGISTERED');
+      assert.match(result.message || '', /not registered to your company/i);
+    });
+
+    it('rejects when company has no registered accounts configured', () => {
+      const data: PayProofVerificationData = {
+        id: 107,
+        status: 'VERIFIED',
+        bank_name: 'TELEBIRR',
+        amount: 300.0,
+        reference_number: 'DGI00XTYQ8',
+        to_account: '2519****1686',
+        to_name: 'Letebrhan Haile Gezahagn',
+        pdf_link_data: {
+          settled_amount: 300.0,
+          credited_party_account_no: '2519****1686',
+          to_name: 'Letebrhan Haile Gezahagn',
+          to_account: '2519****1686',
+        },
+      };
+
+      // Empty registeredAccounts array (no account registered to company)
+      const result = validateAndParseTelebirrData(data, {
+        registeredAccounts: [],
+      });
+
+      assert.strictEqual(result.success, false);
+      assert.strictEqual(result.verified, false);
+      assert.strictEqual(result.status, 'ACCOUNT_NOT_REGISTERED');
+      assert.strictEqual(result.code, 'ACCOUNT_NOT_REGISTERED');
+      assert.strictEqual(result.receiverName, 'Letebrhan Haile Gezahagn');
+      assert.strictEqual(result.receiverAccount, '2519****1686');
+      assert.match(result.message || '', /Payment of ETB 300\.00 to "Letebrhan Haile Gezahagn" \(2519\*\*\*\*1686\) at TELEBIRR is not registered to your company/i);
+      assert.match(result.message || '', /If this account is yours, add it in Accounts so future receipts can verify/i);
     });
   });
 
@@ -549,6 +582,35 @@ describe('PayProof Telebirr Verification Service', () => {
       };
 
       assert.strictEqual(extractPartyName(cbeFallbackResult), 'SADA');
+    });
+
+    it('formats account not registered Telebirr receipt with English and Amharic instructions', async () => {
+      const { formatVerificationResult } = await import('../src/telegram/formatter');
+      const targetDate = new Date('2026-07-18T10:55:00.000Z'); // 1:55 PM in Africa/Addis_Ababa
+
+      const result = {
+        status: 'ACCOUNT_NOT_REGISTERED',
+        code: 'ACCOUNT_NOT_REGISTERED',
+        provider: 'TELEBIRR',
+        txnReference: 'DGI00XTYQ8',
+        amount: 300,
+        settledAmount: 300,
+        receiverName: 'Letebrhan Haile Gezahagn',
+        to_name: 'Letebirhan',
+        receiverAccount: '2519****1686',
+        transactionDate: targetDate.toISOString(),
+      };
+
+      const formatted = formatVerificationResult({ httpStatus: 422, result });
+
+      assert(formatted.includes('❌ *Account not registered — አካውንት አልተመዘገበም*'));
+      assert(formatted.includes('Payment of ETB 300\\.00 to "Letebrhan Haile Gezahagn" \\(2519\\*\\*\\*\\*1686\\) at TELEBIRR is not registered to your company\\.'));
+      assert(formatted.includes('If this account is yours, add it in Accounts so future receipts can verify\\.'));
+      assert(formatted.includes('ክፍያው ትክክል ነው፣ ነገር ግን የመድረሻ ድርጅት አካውንት አልተመዘገበም። የእርስዎ Accounts ውስጥ ያክሉት።'));
+      assert(formatted.includes('👥 *Letebirhan*'));
+      assert(formatted.includes('📅 18 Jul 2026, 1:55 PM'));
+      assert(formatted.includes('ሐምሌ 11, 2018, 7:55 ከሰዓት'));
+      assert(formatted.includes('from verification'));
     });
   });
 });

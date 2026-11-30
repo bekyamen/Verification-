@@ -66,7 +66,7 @@ export interface VerificationRequest extends NormalizedPayload {
 }
 
 export interface ProviderVerificationResult {
-  status: 'VERIFIED' | 'FAILED_UPSTREAM' | 'INVALID_RECEIPT' | 'AMOUNT_MISMATCH' | 'NEEDS_SUFFIX' | 'NEEDS_INPUT';
+  status: 'VERIFIED' | 'FAILED_UPSTREAM' | 'INVALID_RECEIPT' | 'AMOUNT_MISMATCH' | 'NEEDS_SUFFIX' | 'NEEDS_INPUT' | 'ACCOUNT_NOT_REGISTERED' | 'WRONG_RECEIVER' | 'FLAGGED_DUPLICATE';
   amountExtracted: number;
   payerName?: string;
   message?: string;

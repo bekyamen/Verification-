@@ -572,9 +572,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
     if (context && outcome.status === 'VERIFIED' && outcome.reference) {
       try {
         const now = new Date();
-        const verifiedTime = outcome.transactionDate && !isNaN(outcome.transactionDate.getTime())
-          ? outcome.transactionDate
-          : now;
+        const verifiedTime = now;
 
         savedRecord = await prisma.$transaction(async (tx) => {
           const prior = await tx.verificationRecord.findUnique({
@@ -692,7 +690,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
       httpStatus = 200;
     } else if (outcome.status === 'AMOUNT_MISMATCH') {
       httpStatus = 400;
-    } else if (outcome.status === 'INVALID_RECEIPT' || outcome.status === 'WRONG_RECEIVER') {
+    } else if (outcome.status === 'INVALID_RECEIPT' || outcome.status === 'WRONG_RECEIVER' || outcome.status === 'ACCOUNT_NOT_REGISTERED') {
       httpStatus = 422;
     } else if (outcome.status === 'FAILED_UPSTREAM') {
       httpStatus = 502;

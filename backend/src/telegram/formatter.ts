@@ -142,11 +142,11 @@ export function isLikelyPersonOrBusinessName(name?: string | null): boolean {
 
 /** Extract credited party / recipient or payer name from result */
 export function extractPartyName(result: any): string {
-  // 1. Direct receiver name fields
+  // 1. Direct receiver name fields (prefer short to_name / receiverParty if provided)
   const directReceiver =
-    result.receiverName ||
-    result.receiverParty ||
     result.to_name ||
+    result.receiverParty ||
+    result.receiverName ||
     result.accountHolderName ||
     result.receiver;
 
@@ -212,6 +212,56 @@ export function extractPartyName(result: any): string {
   return 'N/A';
 }
 
+/** Format account not registered / wrong receiver result into official company notice */
+export function formatAccountNotRegistered(result: any): string {
+  const cleanAmt = fmtCleanAmount(result.settledAmount ?? result.amount);
+  const numAmt = Number(result.settledAmount ?? result.amount ?? 0);
+  const amtStr = !isNaN(numAmt) ? numAmt.toFixed(2) : cleanAmt;
+
+  const recName =
+    (result.raw as any)?.pdf_link_data?.to_name ||
+    (result.raw as any)?.link_receipt_data?.credited_party_name ||
+    result.receiverName ||
+    result.to_name ||
+    (result.raw as any)?.to_name ||
+    extractPartyName(result) ||
+    'Unknown';
+
+  const recAcc =
+    result.receivingAccount ||
+    result.receiverAccount ||
+    (result.raw as any)?.pdf_link_data?.to_account ||
+    (result.raw as any)?.to_account ||
+    (result.raw as any)?.link_receipt_data?.credited_party_account_no ||
+    '';
+
+  const provStr = esc(String(result.provider ?? 'TELEBIRR').toUpperCase());
+  const party = extractPartyName(result);
+
+  const rawTxDate = result.transactionDate || (result.raw as any)?.transaction_date || result.createdAt;
+  const txDate = rawTxDate ? new Date(rawTxDate) : new Date();
+  const validTxDate = isNaN(txDate.getTime()) ? new Date() : txDate;
+
+  const rawVerifyDate = result.verifiedAt;
+  const verifyDate = rawVerifyDate ? new Date(rawVerifyDate) : new Date();
+  const validVerifyDate =
+    isNaN(verifyDate.getTime()) || verifyDate.getTime() === validTxDate.getTime() ? new Date() : verifyDate;
+
+  const gregStr = formatGregorian(validTxDate);
+  const ethStr = formatEthiopian(validTxDate);
+  const relStr = formatRelativeTime(validTxDate, validVerifyDate);
+
+  return (
+    `❌ *Account not registered — አካውንት አልተመዘገበም*\n\n` +
+    `Payment of ETB ${esc(amtStr)} to "${esc(recName)}"${recAcc ? ` \\(${esc(recAcc)}\\)` : ''} at ${provStr} is not registered to your company\\. If this account is yours, add it in Accounts so future receipts can verify\\.\n\n` +
+    `ክፍያው ትክክል ነው፣ ነገር ግን የመድረሻ ድርጅት አካውንት አልተመዘገበም። የእርስዎ Accounts ውስጥ ያክሉት።\n` +
+    `👥 *${esc(party)}*\n` +
+    `📅 ${esc(gregStr)}\n` +
+    (ethStr ? `   \\(${esc(ethStr)}\\)\n` : '') +
+    (relStr ? `   ${esc(relStr)}` : '')
+  );
+}
+
 export interface FormatOptions {
   httpStatus: number;
   result: any;
@@ -236,13 +286,14 @@ export function formatVerificationResult({ httpStatus, result }: FormatOptions):
       const cleanAmt = fmtCleanAmount(result.settledAmount ?? result.amount);
       const party = extractPartyName(result);
 
-      const rawTxDate = result.transactionDate || result.verifiedAt || result.createdAt;
+      const rawTxDate = result.transactionDate || result.createdAt;
       const txDate = rawTxDate ? new Date(rawTxDate) : new Date();
       const validTxDate = isNaN(txDate.getTime()) ? new Date() : txDate;
 
-      const rawVerifyDate = result.verifiedAt || result.createdAt;
+      const rawVerifyDate = result.verifiedAt;
       const verifyDate = rawVerifyDate ? new Date(rawVerifyDate) : new Date();
-      const validVerifyDate = isNaN(verifyDate.getTime()) ? new Date() : verifyDate;
+      const validVerifyDate =
+        isNaN(verifyDate.getTime()) || verifyDate.getTime() === validTxDate.getTime() ? new Date() : verifyDate;
 
       const gregStr = formatGregorian(validTxDate);
       const ethStr = formatEthiopian(validTxDate);
@@ -258,6 +309,11 @@ export function formatVerificationResult({ httpStatus, result }: FormatOptions):
         (ethStr ? `   \\(${esc(ethStr)}\\)\n` : '') +
         (relStr ? `   ${esc(relStr)}` : '')
       );
+    }
+
+    case 'ACCOUNT_NOT_REGISTERED':
+    case 'WRONG_RECEIVER': {
+      return formatAccountNotRegistered(result);
     }
 
     case 'FLAGGED_DUPLICATE': {
@@ -303,24 +359,17 @@ export function formatVerificationResult({ httpStatus, result }: FormatOptions):
       );
 
     case 'INVALID_RECEIPT': {
-      const isWrongReceiver = /wrong receiver|receiver account mismatch|receiver mismatch|not to your registered/i.test(result.message || '');
+      const isNotRegistered =
+        result.code === 'ACCOUNT_NOT_REGISTERED' ||
+        result.code === 'WRONG_RECEIVER' ||
+        /not registered|account not registered|wrong receiver|receiver account mismatch|receiver mismatch|not to your registered/i.test(result.message || '');
+
+      if (isNotRegistered) {
+        return formatAccountNotRegistered(result);
+      }
+
       const hasRef      = ref && ref !== '?' && ref.trim().length > 1;
       const hasProvider = provider && provider !== '?' && provider.trim().length > 1;
-
-      if (isWrongReceiver) {
-        return (
-          `⚠️ *WRONG RECEIVER — PAYMENT NOT ACCEPTED*\n\n` +
-          `❌ This payment was *NOT* received by your business\\!\n` +
-          `The customer transferred money to *another person's account*\\.\n\n` +
-          (message ? `📋 *Details:* ${message}\n\n` : '') +
-          `🏦 Provider: ${hasProvider ? `\`${provider}\`` : '_Unknown_'}\n` +
-          `🔖 Reference: ${hasRef ? `\`${ref}\`` : '*⚠️ Not found*'}\n` +
-          (amount && amount !== 'N/A' && amount !== 'ETB 0.00' ? `💰 Amount on Receipt: *${esc(amount)}*\n` : '') +
-          (receiver && receiver !== 'N/A' ? `🏧 Paid To Account: ${receiver}\n` : '') +
-          (payer && payer !== 'N/A' ? `👤 Payer: ${payer}\n` : '') +
-          `\n⛔ *Do NOT provide goods or services for this payment, Contact support if you need\\.*`
-        );
-      }
 
       return (
         `🚫 *UNVERIFIED — RECEIPT NOT ACCEPTED*\n\n` +

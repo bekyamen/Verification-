@@ -624,6 +624,7 @@ export function createBot(): Bot {
         mimetype:  mime,
         branchId:  userCtx.branchId,
         cashierId: userCtx.userId,
+        organizationId: userCtx.organizationId,
       });
       logger.info(`[telegram] photo result: ${formatStatusLine(outcome.result)}`);
       replyText = formatVerificationResult({ httpStatus: outcome.status, result: outcome.result });
@@ -687,6 +688,7 @@ export function createBot(): Bot {
         mimetype:  isPdf ? 'application/pdf' : mime,
         branchId:  userCtx.branchId,
         cashierId: userCtx.userId,
+        organizationId: userCtx.organizationId,
       });
       logger.info(`[telegram] document result: ${formatStatusLine(outcome.result)}`);
       replyText = formatVerificationResult({ httpStatus: outcome.status, result: outcome.result });

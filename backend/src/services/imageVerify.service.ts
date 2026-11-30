@@ -32,6 +32,7 @@ export interface ImageVerificationOptions {
   mimetype: string;
   branchId: string;
   cashierId: string;
+  organizationId?: string;
   expectedAmount?: number;
   provider?: string;
   onProgress?: (stage: 'reading' | 'checking_bank') => void;
@@ -50,14 +51,20 @@ async function handlePayProofVerification(
   mimetype: string,
   branchId: string,
   cashierId: string,
+  organizationId?: string,
   expectedAmount?: number,
   onProgress?: (stage: 'reading' | 'checking_bank') => void
 ): Promise<VerificationOutcome | null> {
   if (!process.env.PAYPROOF_SECRET_KEY && !process.env.PAYPROOF_API_KEY) return null;
   try {
     let registeredAccounts: any[] = [];
-    if (branchId) {
-      try {
+    try {
+      if (organizationId) {
+        registeredAccounts = await prisma.bankSettlementAccount.findMany({
+          where: { organizationId, isActive: true, bankName: 'TELEBIRR' },
+          select: { accountNumber: true, accountHolderName: true },
+        });
+      } else if (branchId) {
         const branch = await prisma.branch.findUnique({
           where: { id: branchId },
           include: {
@@ -71,9 +78,9 @@ async function handlePayProofVerification(
           },
         });
         registeredAccounts = branch?.organization?.bankSettlementAccounts ?? [];
-      } catch (e) {
-        // Continue if DB accounts query fails
       }
+    } catch (e) {
+      // Continue if DB accounts query fails
     }
 
     const ppOutcome = await verifyTelebirrReceiptWithPayProof(buffer, 'receipt.jpg', mimetype, {
@@ -87,9 +94,7 @@ async function handlePayProofVerification(
       if (branchId && ppOutcome.reference) {
         try {
           const now = new Date();
-          const verifiedTime = ppOutcome.transactionDate && !isNaN(ppOutcome.transactionDate.getTime())
-            ? ppOutcome.transactionDate
-            : now;
+          const verifiedTime = now;
 
           const branch = await prisma.branch.findUnique({
             where: { id: branchId },
@@ -306,7 +311,7 @@ async function handlePayProofVerification(
           to_name: (ppOutcome.raw as any)?.to_name || ppOutcome.to_name || ppOutcome.receiverName || 'SADA',
           transactionDate: ppOutcome.transactionDate ? ppOutcome.transactionDate.toISOString() : undefined,
           message: ppOutcome.message,
-          verifiedAt: ppOutcome.transactionDate ? ppOutcome.transactionDate.toISOString() : new Date().toISOString(),
+          verifiedAt: new Date().toISOString(),
           recordId: savedRecord?.id,
         },
       };
@@ -322,14 +327,31 @@ async function handlePayProofVerification(
           message: ppOutcome.message,
         },
       };
-    } else if (ppOutcome.status === 'WRONG_RECEIVER') {
+    } else if (ppOutcome.status === 'ACCOUNT_NOT_REGISTERED' || ppOutcome.status === 'WRONG_RECEIVER') {
       return {
         status: 422,
         result: {
-          status: 'INVALID_RECEIPT',
+          status: 'ACCOUNT_NOT_REGISTERED',
+          code: 'ACCOUNT_NOT_REGISTERED',
           provider: 'TELEBIRR',
-          txnReference: ppOutcome.reference,
+          reference: ppOutcome.reference || ppOutcome.txnReference,
+          txnReference: ppOutcome.reference || ppOutcome.txnReference,
+          amount: ppOutcome.settledAmount,
+          settledAmount: ppOutcome.settledAmount,
+          totalDebitedAmount: ppOutcome.totalDebitedAmount,
+          serviceFee: ppOutcome.serviceFee,
+          receiverName:
+            ppOutcome.receiverName ||
+            (ppOutcome.raw as any)?.pdf_link_data?.to_name ||
+            (ppOutcome.raw as any)?.to_name,
+          to_name: (ppOutcome.raw as any)?.to_name || ppOutcome.to_name || ppOutcome.receiverName,
+          receiverAccount: ppOutcome.receiverAccount,
+          payerName: ppOutcome.senderName,
+          payerPhone: ppOutcome.senderPhone,
+          transactionDate: ppOutcome.transactionDate ? ppOutcome.transactionDate.toISOString() : undefined,
+          verifiedAt: new Date().toISOString(),
           message: ppOutcome.message,
+          raw: ppOutcome.raw,
         },
       };
     } else if (ppOutcome.code === 'SUBSCRIPTION_EXPIRED') {
@@ -496,7 +518,7 @@ export async function quickDetectProvider(
 export async function runImageVerification(
   opts: ImageVerificationOptions
 ): Promise<VerificationOutcome> {
-  const { buffer, mimetype, branchId, cashierId, expectedAmount, provider: explicitProvider, onProgress } = opts;
+  const { buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, provider: explicitProvider, onProgress } = opts;
   const t0 = Date.now();
   try { onProgress?.('reading'); } catch {}
 
@@ -592,7 +614,7 @@ export async function runImageVerification(
   const hasPP = Boolean(process.env.PAYPROOF_SECRET_KEY || process.env.PAYPROOF_API_KEY);
   if (effectiveProvider === 'TELEBIRR' && hasPP) {
     const pp = await handlePayProofVerification(
-      buffer, mimetype, branchId, cashierId, expectedAmount, onProgress
+      buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress
     );
     if (pp) {
       logger.info(`[perf] path=telebirr-direct-pp status=${pp.result?.status} total=${Date.now() - t0}ms`);
@@ -604,7 +626,7 @@ export async function runImageVerification(
   // 1. PayProof fallback, memoized (one upload max), started only for Telebirr
   let ppPromise: Promise<VerificationOutcome | null> | null = null;
   const runPayProof = () =>
-    (ppPromise ??= handlePayProofVerification(buffer, mimetype, branchId, cashierId, expectedAmount, onProgress)
+    (ppPromise ??= handlePayProofVerification(buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress)
       .catch(() => null));
   if (hasPP && effectiveProvider === 'TELEBIRR') {
     runPayProof();
@@ -885,6 +907,7 @@ export async function verifyImage(
       options?.mimetype || 'image/jpeg',
       options?.branchId || '',
       options?.cashierId || '',
+      options?.organizationId,
       options?.expectedAmount,
       options?.onProgress
     ).then((r) => {

@@ -196,8 +196,9 @@ export const processVerification = async (options: VerificationRequest): Promise
       return {
         status: 422,
         result: {
-          status: 'INVALID_RECEIPT',
-          message: `No active registered receiving accounts found for provider ${provider}. Verification cannot proceed.`,
+          status: 'ACCOUNT_NOT_REGISTERED',
+          code: 'ACCOUNT_NOT_REGISTERED',
+          message: `Payment at ${provider} is not registered to your company. If this account is yours, add it in Accounts so future receipts can verify.`,
           provider,
           txnReference
         },
@@ -298,7 +299,10 @@ export const processVerification = async (options: VerificationRequest): Promise
       };
     }
 
-    let dbStatus = finalStatus;
+    let dbStatus: any = finalStatus;
+    if (finalStatus === 'ACCOUNT_NOT_REGISTERED' || finalStatus === 'WRONG_RECEIVER') {
+      dbStatus = 'INVALID_RECEIPT';
+    }
     const isSuccessful = finalStatus === 'VERIFIED';
 
     const storedReceiptImageUrl = isSuccessful ? receiptImageUrl : null;
@@ -391,6 +395,10 @@ export const processVerification = async (options: VerificationRequest): Promise
         if (providerResult.receiverAccount) (record as any).receivingAccount = providerResult.receiverAccount;
         if (providerResult.payerName) (record as any).payerName = providerResult.payerName;
         if (providerResult.reference) (record as any).txnReference = providerResult.reference;
+        if (finalStatus === 'ACCOUNT_NOT_REGISTERED' || finalStatus === 'WRONG_RECEIVER') {
+          (record as any).status = finalStatus;
+          (record as any).code = finalStatus;
+        }
       }
 
       if (resolvedReceiverName) {
@@ -404,10 +412,15 @@ export const processVerification = async (options: VerificationRequest): Promise
 
     const totalDbMs = dbLookupMs + (Date.now() - tTx0);
 
-    if (result.status === 'AMOUNT_MISMATCH') {
+    if ((result as any).status === 'AMOUNT_MISMATCH') {
       return { status: 400, result, timings: { dbMs: totalDbMs, bankMs } };
     }
-    if (result.status === 'INVALID_RECEIPT' || result.status === 'FAILED_UPSTREAM') {
+    if (
+      (result as any).status === 'INVALID_RECEIPT' ||
+      (result as any).status === 'FAILED_UPSTREAM' ||
+      (result as any).status === 'ACCOUNT_NOT_REGISTERED' ||
+      (result as any).status === 'WRONG_RECEIVER'
+    ) {
       return { status: 422, result, timings: { dbMs: totalDbMs, bankMs } };
     }
 

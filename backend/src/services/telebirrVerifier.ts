@@ -168,19 +168,19 @@ export class TelebirrVerifier implements ProviderVerifier {
           `[TelebirrVerifier] Receiver phone "${receiverPhone}" / name "${receiverName}" did not match any registered accounts: ` +
             registeredAccounts.map((a) => `${a.accountNumber} (${a.accountHolderName})`).join(', ')
         );
-        const receiverInfo = receiverPhone
-          ? `${receiverPhone}${receiverName ? ` (${receiverName})` : ''}`
-          : (receiverName || 'another account');
-        const regAcctsStr = registeredAccounts.map((a) => a.accountNumber).join(', ');
+        const receiverNameStr = receiverName || (res.creditedPartyName || 'Unknown');
+        const cleanAmt = parsedAmount > 0 ? parsedAmount.toFixed(2) : (payload.amount || 0).toFixed(2);
 
         return {
-          status: 'INVALID_RECEIPT',
-          amountExtracted: res.totalPaidAmount ? parseFloat(res.totalPaidAmount) : (payload.amount || 0),
+          status: 'ACCOUNT_NOT_REGISTERED',
+          code: 'ACCOUNT_NOT_REGISTERED',
+          amountExtracted: parsedAmount > 0 ? parsedAmount : (payload.amount || 0),
           reference: res.receiptNo || payload.txnReference,
-          receiverAccount: receiverInfo,
+          receiverAccount: receiverPhone || undefined,
+          receiverName: receiverNameStr,
           payerName: res.payerName,
           date: res.paymentDate ? new Date(res.paymentDate) : undefined,
-          message: `Wrong Receiver: Payment was sent to ${receiverInfo}, not to your registered Telebirr account (${regAcctsStr}).`,
+          message: `Payment of ETB ${cleanAmt} to "${receiverNameStr}"${receiverPhone ? ` (${receiverPhone})` : ''} at TELEBIRR is not registered to your company. If this account is yours, add it in Accounts so future receipts can verify.`,
         };
       }
 
@@ -256,6 +256,42 @@ export class TelebirrVerifier implements ProviderVerifier {
       if (isNotFound) {
         const hasImageProof = !!payload.receiptImageUrl;
         const ocrAmount = payload.amount || 0;
+
+        if (registeredAccounts.length === 0) {
+          return {
+            status: 'ACCOUNT_NOT_REGISTERED',
+            code: 'ACCOUNT_NOT_REGISTERED',
+            amountExtracted: ocrAmount,
+            reference: payload.txnReference,
+            message: `Payment at TELEBIRR is not registered to your company. If this account is yours, add it in Accounts so future receipts can verify.`,
+          };
+        }
+
+        // Match against registered accounts if image proof is present
+        let matchedFallback = false;
+        if (payload.rawText) {
+          const ocrUpper = payload.rawText.toUpperCase();
+          const ocrDigits = payload.rawText.replace(/\D/g, '');
+          matchedFallback = registeredAccounts.some((acc) => {
+            const na = normalizePhone(acc.accountNumber);
+            if (na.length >= 7 && ocrDigits.includes(na)) return true;
+            if (acc.accountHolderName) {
+              const aWords = acc.accountHolderName.toUpperCase().split(/\s+/).filter((w) => w.length > 2);
+              if (aWords.some((w) => ocrUpper.includes(w))) return true;
+            }
+            return false;
+          });
+        }
+
+        if (!matchedFallback) {
+          return {
+            status: 'ACCOUNT_NOT_REGISTERED',
+            code: 'ACCOUNT_NOT_REGISTERED',
+            amountExtracted: ocrAmount,
+            reference: payload.txnReference,
+            message: `Payment at TELEBIRR is not registered to your company. If this account is yours, add it in Accounts so future receipts can verify.`,
+          };
+        }
 
         if (hasImageProof && ocrAmount > 0) {
           return {

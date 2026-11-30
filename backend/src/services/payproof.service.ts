@@ -83,7 +83,7 @@ export interface PayProofVerificationData {
 export interface PayProofVerificationResult {
   success: boolean;
   verified: boolean;
-  status: 'VERIFIED' | 'AMOUNT_MISMATCH' | 'INVALID_RECEIPT' | 'FAILED_UPSTREAM' | 'WRONG_RECEIVER' | 'FLAGGED_DUPLICATE';
+  status: 'VERIFIED' | 'AMOUNT_MISMATCH' | 'INVALID_RECEIPT' | 'FAILED_UPSTREAM' | 'WRONG_RECEIVER' | 'FLAGGED_DUPLICATE' | 'ACCOUNT_NOT_REGISTERED';
   code?: string;
   provider: 'TELEBIRR';
   reference: string;
@@ -591,17 +591,17 @@ export function validateAndParseTelebirrData(
   }
 
   // ── 6. Masked Account & Receiver Matching ───────────────────────────────────
-  const registeredAccounts = options?.registeredAccounts || [];
-  if (registeredAccounts.length > 0) {
-    let matched = false;
+  const registeredAccounts = options?.registeredAccounts;
+  let matched = false;
 
+  if (registeredAccounts !== undefined) {
     // A. Check phone matching (handles masked numbers like 2519****1087)
-    if (receiverAccount) {
+    if (registeredAccounts.length > 0 && receiverAccount) {
       matched = registeredAccounts.some((acc) => phonesMatch(receiverAccount, acc.accountNumber));
     }
 
     // B. Check official beneficiary name matching
-    if (!matched && receiverName) {
+    if (registeredAccounts.length > 0 && !matched && receiverName) {
       const rUpper = receiverName.toUpperCase();
       const rWords = rUpper.split(/\s+/).filter((w) => w.length > 2);
 
@@ -614,16 +614,28 @@ export function validateAndParseTelebirrData(
     }
 
     if (!matched) {
-      const regList = registeredAccounts.map((a) => `${a.accountNumber} (${a.accountHolderName})`).join(', ');
+      const cleanAmt = !isNaN(settledAmount) ? settledAmount.toFixed(2) : '0.00';
+      const recName =
+        (data.pdf_link_data?.to_name || '') ||
+        (data.link_receipt_data?.credited_party_name || '') ||
+        receiverName ||
+        (data.to_name || '');
+      const recAcc =
+        receiverAccount ||
+        (data.to_account || (data.pdf_link_data?.to_account || '')) ||
+        (data.link_receipt_data?.credited_party_account_no || '');
+
+      const accountMsg = `Payment of ETB ${cleanAmt} to "${recName}"${recAcc ? ` (${recAcc})` : ''} at TELEBIRR is not registered to your company. If this account is yours, add it in Accounts so future receipts can verify.`;
+
       logger.warn(
-        `[PayProof] Wrong receiver: Payment was sent to ${receiverAccount || 'unknown'} (${receiverName || 'unknown'}), not registered account (${regList})`
+        `[PayProof] Account not registered: Payment was sent to ${recAcc || 'unknown'} (${recName || 'unknown'}), not registered to company`
       );
 
       return {
         success: false,
         verified: false,
-        status: 'WRONG_RECEIVER',
-        code: 'WRONG_RECEIVER',
+        status: 'ACCOUNT_NOT_REGISTERED',
+        code: 'ACCOUNT_NOT_REGISTERED',
         provider: 'TELEBIRR',
         reference,
         txnReference: reference,
@@ -634,10 +646,11 @@ export function validateAndParseTelebirrData(
         currency: 'ETB',
         senderName,
         senderPhone,
-        receiverName,
-        receiverAccount,
+        receiverName: recName,
+        to_name: data.to_name || (data.pdf_link_data?.to_name || recName),
+        receiverAccount: recAcc,
         transactionDate: txDate,
-        message: `Wrong receiver: Payment was sent to ${receiverAccount || 'another number'} (${receiverName || 'unmatched party'}), not to your registered Telebirr accounts (${regList}).`,
+        message: accountMsg,
         requestId: reqId,
         raw: data,
       };
