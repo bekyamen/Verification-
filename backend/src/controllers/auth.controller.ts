@@ -111,7 +111,12 @@ export const register = async (req: Request, res: Response): Promise<void> => {
     });
 
     if (duplicateUser) {
-      res.status(409).json({ error: 'Account already exists. Please sign in.' });
+      const phoneMatched = phoneCandidates.includes(duplicateUser.phone);
+      res.status(409).json({
+        error: phoneMatched
+          ? 'This phone number is already registered. Please sign in.'
+          : 'Account already exists. Please sign in.',
+      });
       return;
     }
 
@@ -143,6 +148,20 @@ export const register = async (req: Request, res: Response): Promise<void> => {
           telegramUserId: null,
         },
       });
+
+      // Remove any orphaned organization that owns this phone without an admin/non-cashier user
+      const existingOrg = await tx.organization.findUnique({
+        where: { phone: normalizedPhone },
+        include: {
+          users: {
+            where: { role: { not: 'CASHIER' } },
+            select: { id: true },
+          },
+        },
+      });
+      if (existingOrg && existingOrg.users.length === 0) {
+        await tx.organization.delete({ where: { id: existingOrg.id } });
+      }
 
       createdOrg = await tx.organization.create({
         data: {
@@ -481,7 +500,21 @@ export const getMe = async (req: AuthenticatedRequest, res: Response): Promise<v
       return;
     }
 
-    const isAdmin = user.role === 'OWNER' || user.role === 'MANAGER';
+    if (user.lockedUntil && user.lockedUntil > new Date()) {
+      res.status(401).json({ error: 'This account has been disabled. Please sign in again.' });
+      return;
+    }
+
+    let effectiveRole = user.role;
+    if (effectiveRole === 'USER') {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: { role: 'OWNER' },
+      }).catch(() => {});
+      effectiveRole = 'OWNER';
+    }
+
+    const isAdmin = effectiveRole === 'OWNER' || effectiveRole === 'MANAGER';
     let accountsCount = 0;
     let cashiersCount = 0;
 
@@ -499,7 +532,7 @@ export const getMe = async (req: AuthenticatedRequest, res: Response): Promise<v
         id: user.id,
         fullName: user.fullName,
         phone: cleanPhone,
-        role: user.role,
+        role: effectiveRole,
         isAdmin,
         accountType: user.accountType,
         organizationId: user.organizationId,
@@ -763,7 +796,17 @@ export const telegramPhoneLogin = async (req: Request, res: Response): Promise<v
       return;
     }
 
-    // 5. Update linked telegramId on user record if missing or updated
+    // 5. Ensure legacy self-registered USER accounts are promoted to OWNER (admin)
+    let effectiveRole = user.role;
+    if (effectiveRole === 'USER') {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: { role: 'OWNER' },
+      }).catch(() => {});
+      effectiveRole = 'OWNER';
+    }
+
+    // 6. Update linked telegramId on user record if missing or updated
     if (user.telegramId !== telegramUserId) {
       try {
         await prisma.user.updateMany({
@@ -783,13 +826,13 @@ export const telegramPhoneLogin = async (req: Request, res: Response): Promise<v
       }
     }
 
-    // 6. Reset any failed login attempts
+    // 7. Reset any failed login attempts
     await resetLoginAttempts(user.id);
 
-    // 7. Issue 7-day session JWT token
+    // 8. Issue 7-day session JWT token
     const payload: JwtPayload = {
       userId: user.id,
-      role: user.role,
+      role: effectiveRole,
       organizationId: user.organizationId,
       branchId: user.branchId,
     };
@@ -798,9 +841,9 @@ export const telegramPhoneLogin = async (req: Request, res: Response): Promise<v
     // Set HttpOnly auth cookie
     res.cookie('token', token, COOKIE_OPTIONS);
 
-    const isAdmin = user.role === 'OWNER' || user.role === 'MANAGER';
+    const isAdmin = effectiveRole === 'OWNER' || effectiveRole === 'MANAGER';
 
-    logger.info(`[telegram-login] Passwordless login successful for ${user.fullName} (${user.role}) via phone=${normalizedPhone}`);
+    logger.info(`[telegram-login] Passwordless login successful for ${user.fullName} (${effectiveRole}) via phone=${normalizedPhone}`);
 
     res.status(200).json({
       message: `Welcome back, ${user.fullName.split(' ')[0]}!`,
@@ -809,7 +852,7 @@ export const telegramPhoneLogin = async (req: Request, res: Response): Promise<v
         id: user.id,
         fullName: user.fullName,
         phone: user.phone,
-        role: user.role,
+        role: effectiveRole,
         isAdmin,
         organizationId: user.organizationId,
         organizationName: user.organization?.name,

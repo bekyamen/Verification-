@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs';
 import { AuthenticatedRequest } from '../types';
 import prisma from '../utils/prisma';
 import { z } from 'zod';
+import { clearUserContextCache } from '../telegram/bot';
 
 const createCashierSchema = z.object({
   fullName: z.string().trim().min(2, 'Full name must be at least 2 characters'),
@@ -289,7 +290,7 @@ export const setCashierStatus = async (req: AuthenticatedRequest, res: Response)
 
     const target = await prisma.user.findUnique({
       where: { id: cashierId },
-      select: { organizationId: true, role: true },
+      select: { organizationId: true, role: true, telegramId: true, telegramUserId: true },
     });
 
     if (!target || target.organizationId !== organizationId) {
@@ -305,9 +306,17 @@ export const setCashierStatus = async (req: AuthenticatedRequest, res: Response)
 
     const updated = await prisma.user.update({
       where: { id: cashierId },
-      data: { lockedUntil },
+      data: {
+        lockedUntil,
+        ...(!active ? { telegramId: null, telegramUserId: null } : {}),
+      },
       select: { id: true, fullName: true, role: true, branchId: true, lockedUntil: true },
     });
+
+    if (!active) {
+      if (target.telegramId) clearUserContextCache(target.telegramId);
+      if (target.telegramUserId) clearUserContextCache(target.telegramUserId);
+    }
 
     const now = new Date();
     const isActive = updated.lockedUntil === null || updated.lockedUntil <= now;
@@ -344,7 +353,7 @@ export const deleteCashier = async (req: AuthenticatedRequest, res: Response): P
 
     const target = await prisma.user.findUnique({
       where: { id: cashierId },
-      select: { organizationId: true, role: true },
+      select: { organizationId: true, role: true, telegramId: true, telegramUserId: true },
     });
 
     if (!target || target.organizationId !== organizationId) {
@@ -356,7 +365,20 @@ export const deleteCashier = async (req: AuthenticatedRequest, res: Response): P
       return;
     }
 
-    await prisma.user.delete({ where: { id: cashierId } });
+    await prisma.$transaction(async (tx) => {
+      await tx.bankSettlementAccount.updateMany({
+        where: { createdById: cashierId },
+        data: { createdById: null },
+      });
+      await tx.bankSettlementAccount.updateMany({
+        where: { updatedById: cashierId },
+        data: { updatedById: null },
+      });
+      await tx.user.delete({ where: { id: cashierId } });
+    });
+
+    if (target.telegramId) clearUserContextCache(target.telegramId);
+    if (target.telegramUserId) clearUserContextCache(target.telegramUserId);
 
     res.status(200).json({
       message: 'Cashier removed successfully',

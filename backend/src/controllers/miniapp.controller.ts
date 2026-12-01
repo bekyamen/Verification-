@@ -117,12 +117,17 @@ export const miniappAuth = async (req: Request, res: Response): Promise<void> =>
 
     const telegramId = BigInt(parsed.user.id);
 
-    // Check if this Telegram ID is already linked to a non-cashier API user.
+    // Check if this Telegram ID is already linked to an active non-cashier API user.
     // Cashiers authenticate strictly with their admin-created password and must not auto-login via Telegram.
+    const now = new Date();
     const linked = await prisma.user.findFirst({
       where: {
         telegramId,
         role: { not: 'CASHIER' },
+        OR: [
+          { lockedUntil: null },
+          { lockedUntil: { lte: now } },
+        ],
       },
       select: {
         id: true, role: true, organizationId: true, branchId: true,
@@ -131,15 +136,24 @@ export const miniappAuth = async (req: Request, res: Response): Promise<void> =>
     });
 
     if (linked) {
+      let effectiveRole = linked.role;
+      if (effectiveRole === 'USER') {
+        await prisma.user.update({
+          where: { id: linked.id },
+          data: { role: 'OWNER' },
+        }).catch(() => {});
+        effectiveRole = 'OWNER';
+      }
+
       // Return a 7-day JWT so the Mini App stays logged in
       const payload: JwtPayload = {
         userId: linked.id,
-        role:   linked.role,
+        role:   effectiveRole,
         organizationId: linked.organizationId,
         branchId: linked.branchId,
       };
       const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '7d' });
-      const isAdmin = linked.role === 'OWNER' || linked.role === 'MANAGER';
+      const isAdmin = effectiveRole === 'OWNER' || effectiveRole === 'MANAGER';
 
       res.status(200).json({
         token,
@@ -147,7 +161,7 @@ export const miniappAuth = async (req: Request, res: Response): Promise<void> =>
           id:             linked.id,
           fullName:       linked.fullName,
           phone:          linked.phone,
-          role:           linked.role,
+          role:           effectiveRole,
           isAdmin,
           branchId:       linked.branchId,
           organizationId: linked.organizationId,
@@ -286,7 +300,7 @@ export const miniappMe = async (req: AuthenticatedRequest, res: Response): Promi
     const user = await prisma.user.findUnique({
       where: { id: userId },
       select: {
-        id: true, fullName: true, phone: true, role: true,
+        id: true, fullName: true, phone: true, role: true, lockedUntil: true,
         branchId: true, organizationId: true, telegramId: true,
         organization: { select: { name: true } },
         branch: { select: { id: true, name: true } },
@@ -295,12 +309,25 @@ export const miniappMe = async (req: AuthenticatedRequest, res: Response): Promi
     });
 
     if (!user) { res.status(404).json({ error: 'User not found' }); return; }
+    if (user.lockedUntil && user.lockedUntil > new Date()) {
+      res.status(401).json({ error: 'This account has been disabled.' });
+      return;
+    }
+
+    let effectiveRole = user.role;
+    if (effectiveRole === 'USER') {
+      await prisma.user.update({
+        where: { id: user.id },
+        data: { role: 'OWNER' },
+      }).catch(() => {});
+      effectiveRole = 'OWNER';
+    }
 
     const accountCount = await prisma.bankSettlementAccount.count({
       where: { organizationId: user.organizationId },
     });
 
-    const isAdmin = user.role === 'OWNER' || user.role === 'MANAGER';
+    const isAdmin = effectiveRole === 'OWNER' || effectiveRole === 'MANAGER';
     const cleanPhone = user.phone.startsWith('CASHIER-') ? null : user.phone;
 
     res.status(200).json({
@@ -308,7 +335,7 @@ export const miniappMe = async (req: AuthenticatedRequest, res: Response): Promi
         id:               user.id,
         fullName:         user.fullName,
         phone:            cleanPhone,
-        role:             user.role,
+        role:             effectiveRole,
         isAdmin,
         branchId:         user.branchId,
         organizationId:   user.organizationId,

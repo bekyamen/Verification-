@@ -40,6 +40,7 @@ export async function getRegisteredUser(fromId: number | bigint | undefined): Pr
     });
 
     if (!user) return null;
+    if (user.lockedUntil && user.lockedUntil > new Date()) return null;
 
     let branchId = user.branchId;
     let branchName = user.branch?.name ?? '';
@@ -56,13 +57,14 @@ export async function getRegisteredUser(fromId: number | bigint | undefined): Pr
 
     if (!branchId) return null;
 
-    const isAdmin = user.role === 'OWNER' || user.role === 'MANAGER';
+    const effectiveRole = user.role === 'USER' ? 'OWNER' : user.role;
+    const isAdmin = effectiveRole === 'OWNER' || effectiveRole === 'MANAGER';
 
     return {
       userId: user.id,
       fullName: user.fullName,
       phone: user.phone,
-      role: user.role,
+      role: effectiveRole,
       isAdmin,
       organizationId: user.organizationId,
       organizationName: user.organization.name,
