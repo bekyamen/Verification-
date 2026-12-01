@@ -117,9 +117,13 @@ export const miniappAuth = async (req: Request, res: Response): Promise<void> =>
 
     const telegramId = BigInt(parsed.user.id);
 
-    // Check if this Telegram ID is already linked to an API user
-    const linked = await prisma.user.findUnique({
-      where: { telegramId },
+    // Check if this Telegram ID is already linked to a non-cashier API user.
+    // Cashiers authenticate strictly with their admin-created password and must not auto-login via Telegram.
+    const linked = await prisma.user.findFirst({
+      where: {
+        telegramId,
+        role: { not: 'CASHIER' },
+      },
       select: {
         id: true, role: true, organizationId: true, branchId: true,
         fullName: true, phone: true,
@@ -135,6 +139,7 @@ export const miniappAuth = async (req: Request, res: Response): Promise<void> =>
         branchId: linked.branchId,
       };
       const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '7d' });
+      const isAdmin = linked.role === 'OWNER' || linked.role === 'MANAGER';
 
       res.status(200).json({
         token,
@@ -143,6 +148,7 @@ export const miniappAuth = async (req: Request, res: Response): Promise<void> =>
           fullName:       linked.fullName,
           phone:          linked.phone,
           role:           linked.role,
+          isAdmin,
           branchId:       linked.branchId,
           organizationId: linked.organizationId,
         },
@@ -183,6 +189,12 @@ export const miniappLink = async (req: AuthenticatedRequest, res: Response): Pro
       return;
     }
 
+    // Never link Telegram identity to cashier accounts
+    if (req.user?.role === 'CASHIER') {
+      res.status(200).json({ ok: true, skipped: true });
+      return;
+    }
+
     let parsed: ParsedInitData;
     try {
       parsed = verifyInitData(initData);
@@ -198,16 +210,23 @@ export const miniappLink = async (req: AuthenticatedRequest, res: Response): Pro
 
     const telegramId = BigInt(parsed.user.id);
 
-    // Check the telegramId isn't already linked to a DIFFERENT user
+    // Check the telegramId isn't already linked to a DIFFERENT non-cashier user
     const conflict = await prisma.user.findUnique({
       where: { telegramId },
-      select: { id: true, fullName: true },
+      select: { id: true, fullName: true, role: true },
     });
     if (conflict && conflict.id !== userId) {
-      res.status(409).json({
-        error: `This Telegram account is already linked to ${conflict.fullName}. Each Telegram account can only be linked to one user.`,
-      });
-      return;
+      if (conflict.role === 'CASHIER') {
+        await prisma.user.update({
+          where: { id: conflict.id },
+          data: { telegramId: null, telegramUserId: null },
+        });
+      } else {
+        res.status(409).json({
+          error: `This Telegram account is already linked to ${conflict.fullName}. Each Telegram account can only be linked to one user.`,
+        });
+        return;
+      }
     }
 
     await prisma.user.update({

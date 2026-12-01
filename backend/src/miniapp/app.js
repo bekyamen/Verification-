@@ -560,6 +560,7 @@ async function submitAdminLogin() {
 
   _token = data.token;
   _profile = data.user;
+  localStorage.removeItem('manual_logout');
   localStorage.removeItem('cf_logged_out');
   localStorage.setItem('cf_token', _token);
 
@@ -601,6 +602,7 @@ async function submitCashierLogin() {
 
   _token = data.token;
   _profile = data.cashier || data.user;
+  localStorage.removeItem('manual_logout');
   localStorage.removeItem('cf_logged_out');
   localStorage.setItem('cf_token', _token);
 
@@ -1859,6 +1861,11 @@ async function logout() {
       document.cookie = c.replace(/^ +/, '').replace(/=.*/, '=;expires=' + new Date(0).toUTCString() + ';path=/');
     });
   } catch (e) {}
+  const cashierPwdEl = document.getElementById('login-cashier-pwd');
+  if (cashierPwdEl) cashierPwdEl.value = '';
+  const tgBanner = document.getElementById('tg-not-found-banner');
+  if (tgBanner) tgBanner.style.display = 'none';
+  if (typeof switchLoginMode === 'function') switchLoginMode('admin');
   toast('Signed out successfully');
   showScreen('login');
 }

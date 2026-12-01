@@ -92,7 +92,8 @@ export const register = async (req: Request, res: Response): Promise<void> => {
       },
     }).catch(() => {});
 
-    // 3. Prevent duplicate accounts by phone number AND telegram_user_id
+    // 3. Prevent duplicate non-cashier accounts by phone number OR Telegram identity.
+    // Cashiers are created by admins and must never block new admin registrations.
     const withoutPlus = normalizedPhone.replace(/^\+/, '');
     const localFormat = normalizedPhone.startsWith('+251') ? '0' + normalizedPhone.slice(4) : null;
     const phoneCandidates = [normalizedPhone, withoutPlus];
@@ -100,6 +101,7 @@ export const register = async (req: Request, res: Response): Promise<void> => {
 
     const duplicateUser = await prisma.user.findFirst({
       where: {
+        role: { not: 'CASHIER' },
         OR: [
           { phone: { in: phoneCandidates } },
           { telegramId: telegramUserId },
@@ -113,9 +115,10 @@ export const register = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    // 5. Role mapping and setup
+    // 5. Role mapping and setup: all self-registered users get the admin (OWNER) role.
+    // Cashiers are only created by an admin and log in with their admin-created password.
     const isBusiness = validatedData.accountType === 'business';
-    const role: Role = isBusiness ? 'OWNER' : 'USER';
+    const role: Role = 'OWNER';
     const businessName = isBusiness ? validatedData.businessName!.trim() : null;
     const branchCount = isBusiness ? validatedData.branchCount! : null;
 
@@ -126,6 +129,21 @@ export const register = async (req: Request, res: Response): Promise<void> => {
     let createdOrg: any;
 
     await prisma.$transaction(async (tx) => {
+      // Detach any stale Telegram identity from cashier rows so it cannot cause a unique conflict
+      await tx.user.updateMany({
+        where: {
+          role: 'CASHIER',
+          OR: [
+            { telegramId: telegramUserId },
+            { telegramUserId },
+          ],
+        },
+        data: {
+          telegramId: null,
+          telegramUserId: null,
+        },
+      });
+
       createdOrg = await tx.organization.create({
         data: {
           name: orgName,
@@ -262,19 +280,25 @@ export const login = async (req: Request, res: Response): Promise<void> => {
       });
     }
 
-    // Safely link Telegram identity if logged in from Telegram
-    if (req.body.initData && typeof req.body.initData === 'string') {
+    // Safely link Telegram identity if logged in from Telegram (non-cashier accounts)
+    if (user.role !== 'CASHIER' && req.body.initData && typeof req.body.initData === 'string') {
       try {
         const parsed = verifyInitData(req.body.initData);
         if (parsed.user?.id) {
           const telegramId = BigInt(parsed.user.id);
           const conflict = await prisma.user.findUnique({
             where: { telegramId },
-            select: { id: true, fullName: true },
+            select: { id: true, fullName: true, role: true },
           });
-          if (conflict && conflict.id !== user.id) {
+          if (conflict && conflict.id !== user.id && conflict.role !== 'CASHIER') {
             logger.warn(`[auth] Telegram ID ${telegramId} already linked to ${conflict.fullName}; cannot re-link to ${user.fullName}`);
           } else {
+            if (conflict && conflict.id !== user.id && conflict.role === 'CASHIER') {
+              await prisma.user.update({
+                where: { id: conflict.id },
+                data: { telegramId: null, telegramUserId: null },
+              });
+            }
             await prisma.user.update({
               where: { id: user.id },
               data: { telegramId },
@@ -296,6 +320,7 @@ export const login = async (req: Request, res: Response): Promise<void> => {
     };
 
     const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '7d' });
+    const isAdmin = user.role === 'OWNER' || user.role === 'MANAGER';
 
     res.cookie('token', token, COOKIE_OPTIONS);
     res.status(200).json({
@@ -306,6 +331,7 @@ export const login = async (req: Request, res: Response): Promise<void> => {
         fullName: user.fullName,
         phone: user.phone,
         role: user.role,
+        isAdmin,
         organizationId: user.organizationId,
         organizationName: user.organization?.name,
         branchId: user.branchId,
@@ -393,31 +419,9 @@ export const cashierPasswordLogin = async (req: Request, res: Response): Promise
       return;
     }
 
-    // Safely link Telegram to cashier if logged in from Telegram
-    if (req.body.initData && typeof req.body.initData === 'string') {
-      try {
-        const parsed = verifyInitData(req.body.initData);
-        if (parsed.user?.id) {
-          const telegramId = BigInt(parsed.user.id);
-          const conflict = await prisma.user.findUnique({
-            where: { telegramId },
-            select: { id: true, fullName: true },
-          });
-          if (conflict && conflict.id !== matched.id) {
-            logger.warn(`[auth] Telegram ID ${telegramId} already linked to ${conflict.fullName}; cannot link to cashier ${matched.fullName}`);
-          } else {
-            await prisma.user.update({
-              where: { id: matched.id },
-              data: { telegramId },
-            });
-            clearUserContextCache(telegramId);
-            logger.info(`[auth] Successfully linked Telegram ID ${telegramId} to cashier ${matched.fullName}`);
-          }
-        }
-      } catch (err: any) {
-        logger.warn(`[auth] Invalid initData during cashier login: ${err.message}`);
-      }
-    }
+    // Do NOT link Telegram identity to cashier accounts on password login:
+    // cashiers authenticate strictly via their admin-created password and must not
+    // claim the device's Telegram ID (which would block admin sign-in or registration).
 
     const payload: JwtPayload = {
       userId: matched.id,
@@ -433,6 +437,7 @@ export const cashierPasswordLogin = async (req: Request, res: Response): Promise
       id: matched.id,
       fullName: matched.fullName,
       role: matched.role,
+      isAdmin: false,
       branchId: matched.branchId,
       branchName: matched.branch?.name,
       organizationId: matched.organizationId,
@@ -496,6 +501,7 @@ export const getMe = async (req: AuthenticatedRequest, res: Response): Promise<v
         phone: cleanPhone,
         role: user.role,
         isAdmin,
+        accountType: user.accountType,
         organizationId: user.organizationId,
         organizationName: user.organization.name,
         branchId: user.branchId,
@@ -526,8 +532,11 @@ export const logout = async (req: Request, res: Response): Promise<void> => {
     let userId: string | undefined = (req as AuthenticatedRequest).user?.userId;
     if (!userId) {
       const authHeader = req.headers.authorization;
-      if (authHeader && authHeader.startsWith('Bearer ')) {
-        const rawToken = authHeader.split(' ')[1];
+      const rawToken =
+        authHeader && authHeader.startsWith('Bearer ')
+          ? authHeader.split(' ')[1]
+          : req.cookies?.token;
+      if (rawToken) {
         try {
           const decoded = jwt.verify(rawToken, JWT_SECRET) as JwtPayload;
           userId = decoded?.userId;
@@ -542,20 +551,30 @@ export const logout = async (req: Request, res: Response): Promise<void> => {
       try {
         const user = await prisma.user.findUnique({
           where: { id: userId },
-          select: { telegramId: true },
+          select: { role: true, telegramId: true, telegramUserId: true },
         });
         if (user?.telegramId) {
           clearUserContextCache(user.telegramId);
+        }
+        if (user?.telegramUserId) {
+          clearUserContextCache(user.telegramUserId);
+        }
 
-          // If client explicitly requested unlinking Telegram on logout
-          const shouldUnlink = (req.body as any)?.unlinkTelegram === true || (req.query as any)?.unlinkTelegram === 'true';
-          if (shouldUnlink) {
-            await prisma.user.update({
-              where: { id: userId },
-              data: { telegramId: null },
-            });
-            logger.info(`[auth] Unlinked telegramId for userId=${userId} on logout`);
-          }
+        // Always unlink Telegram identity for cashiers on sign-out, or when explicitly requested
+        const shouldUnlink =
+          user?.role === 'CASHIER' ||
+          (req.body as any)?.unlinkTelegram === true ||
+          (req.query as any)?.unlinkTelegram === 'true';
+
+        if (user && shouldUnlink && (user.telegramId !== null || user.telegramUserId !== null)) {
+          await prisma.user.update({
+            where: { id: userId },
+            data: {
+              telegramId: null,
+              ...(user.role === 'CASHIER' ? { telegramUserId: null } : {}),
+            },
+          });
+          logger.info(`[auth] Unlinked Telegram identity for userId=${userId} (${user.role}) on logout`);
         }
       } catch (err: any) {
         logger.warn(`[auth] logout: failed to clear bot context: ${err.message}`);
@@ -676,9 +695,10 @@ export const telegramPhoneLogin = async (req: Request, res: Response): Promise<v
 
     const telegramUserId = BigInt(parsed.user.id);
 
-    // 2. Fast 1-tap lookup: check if user already exists by verified Telegram identity
+    // 2. Fast 1-tap lookup: check if a non-cashier user already exists by verified Telegram identity
     let user = await prisma.user.findFirst({
       where: {
+        role: { not: 'CASHIER' },
         OR: [
           { telegramId: telegramUserId },
           { telegramUserId },
@@ -691,8 +711,18 @@ export const telegramPhoneLogin = async (req: Request, res: Response): Promise<v
       },
     });
 
-    // If not yet linked by Telegram ID, check if phone number was provided to link
-    const rawPhone = contact?.phone_number || phone;
+    // If not yet linked by Telegram ID, check if phone number was provided (or recorded in telegram_contacts) to link
+    let rawPhone = contact?.phone_number || phone;
+    if (!user && !rawPhone) {
+      const tgContact = await prisma.telegramContact.findUnique({
+        where: { telegramUserId },
+        select: { phoneNumber: true },
+      }).catch(() => null);
+      if (tgContact?.phoneNumber) {
+        rawPhone = tgContact.phoneNumber;
+      }
+    }
+
     let normalizedPhone = '';
     if (!user && rawPhone) {
       if (contact?.user_id && BigInt(contact.user_id) !== telegramUserId) {
@@ -708,7 +738,10 @@ export const telegramPhoneLogin = async (req: Request, res: Response): Promise<v
       if (localFormat) phoneCandidates.push(localFormat);
 
       user = await prisma.user.findFirst({
-        where: { phone: { in: phoneCandidates } },
+        where: {
+          role: { not: 'CASHIER' },
+          phone: { in: phoneCandidates },
+        },
         include: {
           organization: { select: { id: true, name: true } },
           branch: { select: { id: true, name: true } },
@@ -733,6 +766,13 @@ export const telegramPhoneLogin = async (req: Request, res: Response): Promise<v
     // 5. Update linked telegramId on user record if missing or updated
     if (user.telegramId !== telegramUserId) {
       try {
+        await prisma.user.updateMany({
+          where: {
+            role: 'CASHIER',
+            telegramId: telegramUserId,
+          },
+          data: { telegramId: null, telegramUserId: null },
+        });
         await prisma.user.update({
           where: { id: user.id },
           data: { telegramId: telegramUserId },
