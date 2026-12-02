@@ -18,6 +18,7 @@ import { parseFileBuffer } from './receiptParser.service';
 import { decodeReceiptQr } from './qrDecoder';
 import { dissectPayload } from './linkDissector';
 import { parseReceiptLink } from './receiptLink';
+import { extractAndValidateAwashUrl } from './verifyAwash';
 import { processVerification } from './verification.service';
 import { verifyTelebirrReceiptWithPayProof } from './payproof.service';
 import { notifyAdminsOnCashierVerification } from './notification.service';
@@ -455,7 +456,7 @@ export function directTelebirrAvailable(): boolean {
 export async function quickDetectProvider(
   buffer: Buffer,
   mimetype: string
-): Promise<'CBE' | 'TELEBIRR' | 'UNKNOWN'> {
+): Promise<'CBE' | 'TELEBIRR' | 'AWASH' | 'UNKNOWN'> {
   // 1. Check QR code if decodable (< 350ms)
   try {
     const qr = await Promise.race([
@@ -463,6 +464,9 @@ export async function quickDetectProvider(
       new Promise<null>((r) => setTimeout(() => r(null), 350)),
     ]);
     if (qr) {
+      if (/awashpay\.awashbank\.com|awashbank|awash\s*bank/i.test(qr)) {
+        return 'AWASH';
+      }
       if (/cbe\.com\.et|apps\.cbe|mbreceipt|\bFT[A-Z0-9]{8,16}\b/i.test(qr)) {
         return 'CBE';
       }
@@ -513,6 +517,9 @@ export async function quickDetectProvider(
       const pdfParse = require('pdf-parse');
       const parsed = await pdfParse(buffer, { max: 1 });
       const text = parsed.text || '';
+      if (/awashpay\.awashbank\.com|AwashBank|Awash\s*Bank|AwashBirr/i.test(text)) {
+        return 'AWASH';
+      }
       if (/Commercial Bank of Ethiopia|CBE|\bFT[A-Z0-9]{8,14}\b/i.test(text)) {
         return 'CBE';
       }
@@ -538,7 +545,9 @@ function shouldChargeImageOutcome(outcome: VerificationOutcome): boolean {
     r.status === 'NEEDS_SUFFIX' ||
     r.status === 'QUOTA_EXCEEDED' ||
     r.code === 'UNSUPPORTED_BANK' ||
-    r.code === 'SUBSCRIPTION_EXPIRED'
+    r.code === 'SUBSCRIPTION_EXPIRED' ||
+    r.code === 'UNVERIFIABLE' ||
+    r.awashResult === 'UNVERIFIABLE'
   ) {
     return false;
   }
@@ -614,6 +623,54 @@ export async function runImageVerification(
   }
 }
 
+async function verifyAwashImageLocally(params: {
+  branchId: string;
+  cashierId: string;
+  expectedAmount?: number;
+  qrValue?: string | null;
+  ocrText?: string;
+  ocrTxnId?: string | null;
+  ocrAmount?: number | null;
+  onProgress?: (stage: 'reading' | 'checking_bank') => void;
+}): Promise<VerificationOutcome> {
+  const combinedText = [params.qrValue, params.ocrText].filter(Boolean).join('\n');
+  const awashQr = extractAndValidateAwashUrl(params.qrValue || '');
+  const awashOcr = extractAndValidateAwashUrl(params.ocrText || '');
+  const awashUrlRes = awashQr?.ok ? awashQr : awashOcr?.ok ? awashOcr : null;
+
+  if (awashUrlRes && awashUrlRes.ok) {
+    try { params.onProgress?.('checking_bank'); } catch {}
+    const outcome = await processVerification({
+      branchId: params.branchId,
+      cashierId: params.cashierId,
+      provider: 'AWASH',
+      txnReference: awashUrlRes.token,
+      receiptUrl: awashUrlRes.url,
+      tokenHash: awashUrlRes.tokenHash,
+      amount: params.ocrAmount || undefined,
+      expectedAmount: params.expectedAmount,
+      rawText: combinedText,
+      receiptImageUrl: 'UPLOADED_FILE_PROOF',
+      skipQuota: true,
+    });
+    return { status: outcome.status, result: outcome.result };
+  }
+
+  return {
+    status: 422,
+    result: {
+      status: 'INVALID_RECEIPT',
+      awashResult: 'UNVERIFIABLE',
+      code: 'UNVERIFIABLE',
+      provider: 'AWASH',
+      txnReference: params.ocrTxnId || null,
+      amount: params.ocrAmount || null,
+      message:
+        `Awash Bank receipt detected${params.ocrTxnId ? ` (Txn ID ${params.ocrTxnId})` : ''}, but screenshots do not include the Awash receipt verification link. Please paste the Awash receipt link (https://awashpay.awashbank.com:8225/...) directly. No verification credit was deducted.`,
+    },
+  };
+}
+
 async function runImageVerificationInner(
   opts: ImageVerificationOptions
 ): Promise<VerificationOutcome> {
@@ -629,6 +686,27 @@ async function runImageVerificationInner(
       effectiveProvider = detected;
       logger.info(`[image-verify] Quick-detected provider: ${effectiveProvider} in ${Date.now() - t0}ms`);
     }
+  }
+
+  // ── Fast Path for AWASH (100% Independent Local Logic, ZERO PayProof calls) ───
+  if (effectiveProvider === 'AWASH') {
+    const [qrValue, ocrResult] = await Promise.all([
+      Promise.race([
+        decodeReceiptQr(buffer, mimetype).catch(() => null),
+        new Promise<null>((r) => setTimeout(() => r(null), 1200)),
+      ]),
+      parseFileBuffer(buffer, mimetype).catch(() => null),
+    ]);
+    return verifyAwashImageLocally({
+      branchId,
+      cashierId,
+      expectedAmount,
+      qrValue,
+      ocrText: ocrResult?.rawText || '',
+      ocrTxnId: ocrResult?.txnReference || null,
+      ocrAmount: ocrResult?.amount || null,
+      onProgress,
+    });
   }
 
   // ── Fast Path for CBE (100% Local Logic, ZERO PayProof calls) ────────────────
@@ -861,11 +939,27 @@ async function runImageVerificationInner(
   // Determine provider
   let detectedProvider = effectiveProvider || explicitProvider || ocrResult?.provider || 'UNKNOWN';
   if (detectedProvider === 'UNKNOWN') {
-    if (/CBE|COMMERCIAL BANK|\bFT[A-Z0-9]{8,14}\b/i.test(ocrText)) {
+    if (/AWASH\s*BANK|AWASHBANK|AWASHBIRR|AWASHPAY\.AWASHBANK\.COM|EDRRF\s*CONTRIBUTION/i.test(ocrText)) {
+      detectedProvider = 'AWASH';
+    } else if (/CBE|COMMERCIAL BANK|\bFT[A-Z0-9]{8,14}\b/i.test(ocrText)) {
       detectedProvider = 'CBE';
     } else if (/TELEBIRR|ETHIO TELECOM/i.test(ocrText)) {
       detectedProvider = 'TELEBIRR';
     }
+  }
+
+  // Independent Awash Bank handling (NEVER routed through PayProof)
+  if (detectedProvider === 'AWASH') {
+    return verifyAwashImageLocally({
+      branchId,
+      cashierId,
+      expectedAmount,
+      qrValue,
+      ocrText,
+      ocrTxnId: ocrResult?.txnReference || null,
+      ocrAmount: ocrResult?.amount || null,
+      onProgress,
+    });
   }
 
   // If OCR indicates Telebirr, await PayProof fallback
@@ -901,10 +995,27 @@ async function runImageVerificationInner(
     }
   }
 
+  // Handle AWASH if discovered via dissectPayload (still NEVER call PayProof)
+  if (detectedProvider === 'AWASH') {
+    return verifyAwashImageLocally({
+      branchId,
+      cashierId,
+      expectedAmount,
+      qrValue,
+      ocrText,
+      ocrTxnId: txnReference,
+      ocrAmount: ocrResult?.amount || null,
+      onProgress,
+    });
+  }
+
   // Unreadable receipt handling
   if (!txnReference || detectedProvider === 'UNKNOWN') {
-    // If PayProof was running in background, check its result
-    if (hasPP && (!effectiveProvider || effectiveProvider === 'TELEBIRR')) {
+    const mentionsNonTelebirrBank = /(?:AWASH|CBE|COMMERCIAL\s*BANK|BOA|ABYSSINIA|DASHEN|ZEMEN|M-?PESA|SIINQEE)/i.test(
+      ocrText
+    );
+    // If PayProof was running in background (and image isn't another bank's receipt), check its result
+    if (hasPP && !mentionsNonTelebirrBank && (!effectiveProvider || effectiveProvider === 'TELEBIRR')) {
       const ppResult = await runPayProof();
       if (ppResult) {
         return ppResult;

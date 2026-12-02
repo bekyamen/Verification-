@@ -40,8 +40,32 @@ export const parseRawText = (rawText: string): ExtractedReceiptData => {
     return null;
   };
 
+  // Heuristics for Awash Bank / AwashBirr Pro (checked BEFORE loose 'FT' fallback)
+  const awashUrlMatch = rawText.match(/https:\/\/awashpay\.awashbank\.com:8225\/[A-Za-z0-9_-]+/i);
+  if (
+    awashUrlMatch ||
+    normalizedText.includes('AWASHBANK') ||
+    normalizedText.includes('AWASH BANK') ||
+    normalizedText.includes('AWASHBIRR') ||
+    normalizedText.includes('AWASHPAY.AWASHBANK.COM') ||
+    normalizedText.includes('EDRRF CONTRIBUTION')
+  ) {
+    provider = 'AWASH';
+    if (awashUrlMatch) {
+      txnReference = awashUrlMatch[0];
+    } else {
+      const awashTxnMatch =
+        normalizedText.match(/(?:TRANSACTION\s*ID|TXN\s*ID|REF(?:ERENCE)?)[:\s]+([A-Z0-9_-]{8,32})/) ||
+        normalizedText.match(/\b(\d{12,20})\b/);
+      if (awashTxnMatch?.[1]) {
+        txnReference = awashTxnMatch[1];
+      }
+    }
+    amount = extractAmount(normalizedText);
+  }
+
   // Heuristics for CBE
-  if (normalizedText.includes('CBE') || normalizedText.includes('COMMERCIAL BANK') || normalizedText.includes('FT')) {
+  else if (normalizedText.includes('CBE') || normalizedText.includes('COMMERCIAL BANK') || normalizedText.includes('FT')) {
     provider = 'CBE';
     // 1. Standard FT reference (8-14 alphanumeric characters)
     const cbeRefMatch = normalizedText.match(/\b(FT[A-Z0-9]{8,14})\b/);
@@ -135,7 +159,10 @@ async function initOcrScheduler(): Promise<void> {
     try {
       const newScheduler = createScheduler();
       const localDir = getLocalTessdataDir();
-      const workerOptions: any = { gzip: false };
+      const workerOptions: any = {
+        gzip: false,
+        errorHandler: () => {},
+      };
       if (localDir) {
         workerOptions.langPath = localDir;
       }
@@ -168,6 +195,18 @@ export function warmOcrWorkers(): void {
 }
 
 export const warmOcr = () => initOcrScheduler().catch(() => undefined);
+
+export async function terminateOcrWorkers(): Promise<void> {
+  if (scheduler) {
+    try {
+      await scheduler.terminate();
+    } catch {
+      // Ignore cleanup errors
+    }
+    scheduler = null;
+    initPromise = null;
+  }
+}
 
 /**
  * Pre-process an image buffer with sharp:

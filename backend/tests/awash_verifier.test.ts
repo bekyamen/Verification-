@@ -1,7 +1,7 @@
 import '../src/polyfills';
 import fs from 'fs';
 import path from 'path';
-import { describe, it, beforeEach, afterEach } from 'node:test';
+import { describe, it, beforeEach, afterEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import prisma from '../src/utils/prisma';
 import { dissectPayload } from '../src/services/linkDissector';
@@ -17,6 +17,8 @@ import {
   awashNamesMatch,
 } from '../src/services/awashVerifier';
 import { processVerification } from '../src/services/verification.service';
+import { runImageVerification } from '../src/services/imageVerify.service';
+import { parseRawText, terminateOcrWorkers } from '../src/services/receiptParser.service';
 import { verifierRegistry } from '../src/services/verificationEngine';
 import { formatVerificationResult } from '../src/telegram/formatter';
 import { accountsCache } from '../src/utils/verifyCache';
@@ -645,5 +647,69 @@ describe('Awash Bank Receipt Verification', () => {
     assert.ok(msg.includes('\\*Bekele\\_'));
     assert.ok(msg.includes('alert\\(1\\)'));
     assert.ok(!msg.includes('undefined'));
+  });
+
+  it('detects Awash screenshots independently and NEVER routes Awash uploads to PayProof', async () => {
+    const sampleOcr =
+      'AwashBank Transfer successful Transaction Date 2026-08-11 13:49:37 Transaction Type Send To Bank Amount 100,000 ETB Charge 6.00 ETB VAT 0.90 ETB EDRRF Contribution 0.30 ETB Sender Account 01347******4600/BANK Sender Name YORDANOS LULU KIBRET Receiver Account 01320******500 Receiver Name TIGIST GETACHEW ALI Transaction ID 260811134936338 Thank you for using AwashBirr Pro';
+    const parsedOcr = parseRawText(sampleOcr);
+    assert.equal(parsedOcr.provider, 'AWASH');
+    assert.equal(parsedOcr.txnReference, '260811134936338');
+    assert.equal(parsedOcr.amount, 100000);
+
+    const prevKey = process.env.PAYPROOF_API_KEY;
+    const prevSecret = process.env.PAYPROOF_SECRET_KEY;
+    process.env.PAYPROOF_API_KEY = 'dummy-key';
+    process.env.PAYPROOF_SECRET_KEY = 'dummy-secret';
+
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const sharp = require('sharp');
+      const blankImg = await sharp({
+        create: { width: 120, height: 60, channels: 3, background: { r: 255, g: 255, b: 255 } },
+      })
+        .jpeg()
+        .toBuffer();
+
+      const outcome = await runImageVerification({
+        buffer: blankImg,
+        mimetype: 'image/jpeg',
+        branchId: 'br-awash-1',
+        cashierId: 'c1',
+        organizationId: 'org-awash-1',
+        provider: 'AWASH',
+      });
+      // Fast local AWASH path never calls PayProof; returns clear 422 UNVERIFIABLE and charges 0 credits
+      assert.equal(outcome.status, 422);
+      assert.equal(outcome.result.provider, 'AWASH');
+      assert.equal(outcome.result.awashResult, 'UNVERIFIABLE');
+      assert.equal(db.state.subscriptions.get('org-awash-1')?.usedInPeriod, 0);
+
+      // Also verify auto-detection on real Awash screenshot (when present) NEVER calls PayProof
+      const realAwashScreenshot =
+        '/home/ma/.gemini/antigravity/brain/0eb8d20f-3331-497c-b2a4-776cfd10c7e1/.user_uploaded/media_1796242549086_5609dbf7.jpg';
+      if (fs.existsSync(realAwashScreenshot)) {
+        const autoOutcome = await runImageVerification({
+          buffer: fs.readFileSync(realAwashScreenshot),
+          mimetype: 'image/jpeg',
+          branchId: 'br-awash-1',
+          cashierId: 'c1',
+          organizationId: 'org-awash-1',
+        });
+        assert.equal(autoOutcome.status, 422);
+        assert.equal(autoOutcome.result.provider, 'AWASH');
+        assert.equal(autoOutcome.result.awashResult, 'UNVERIFIABLE');
+        assert.equal(db.state.subscriptions.get('org-awash-1')?.usedInPeriod, 0);
+      }
+    } finally {
+      if (prevKey === undefined) delete process.env.PAYPROOF_API_KEY;
+      else process.env.PAYPROOF_API_KEY = prevKey;
+      if (prevSecret === undefined) delete process.env.PAYPROOF_SECRET_KEY;
+      else process.env.PAYPROOF_SECRET_KEY = prevSecret;
+    }
+  });
+
+  after(async () => {
+    await terminateOcrWorkers();
   });
 });
