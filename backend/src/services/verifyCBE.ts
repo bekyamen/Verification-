@@ -32,7 +32,7 @@ const CBE_LEGACY_BASE = 'https://apps.cbe.com.et:100';
 
 // ── Reference patterns ───────────────────────────────────────────────────────
 // Matches https://mbreciept.cbe.com.et/v2-<token> — captures the full "v2-xxx" path segment
-const MBRECIEPT_URL_RE = /^https?:\/\/(?:mbreciept|mbreceipt)\.cbe\.com\.et\/(v2-[A-Za-z0-9]+)/i;
+const MBRECIEPT_URL_RE = /^https?:\/\/(?:mbreciept|mbreceipt)\.cbe\.com\.et\/(v2-[A-Za-z0-9_-]+)/i;
 const TOKEN_RE = /^[A-Za-z0-9_-]{15,60}$/;      // new short token
 const FT_RE = /^FT[A-Z0-9]{8,14}$/i;             // legacy FT reference
 const LEGACY_APPS_URL_RE = /^https?:\/\/apps\.cbe\.com\.et/i;
@@ -41,21 +41,43 @@ const LEGACY_COMBINED_RE = /^(FT[A-Z0-9]{8,14})(\d{8})$/i; // FT...{8-digit suff
 const ACCOUNT_LENGTH = 13;
 const MAX_RETRIES = 2;
 const BASE_DELAY_MS = 150;
-/** Timeout for the v2 token endpoint — kept short so ISP blocks fail fast. */
-const TOKEN_TIMEOUT_MS = 3_000;
+/** Timeout for the v2 token endpoint (default 8s, configurable via CBE_TOKEN_TIMEOUT_MS). */
+const TOKEN_TIMEOUT_MS = Number(process.env.CBE_TOKEN_TIMEOUT_MS ?? 8_000);
 /** Timeout for the legacy apps.cbe.com.et portal — kept short; hedging covers slowness. */
-const LEGACY_TIMEOUT_MS = 4_500;
+const LEGACY_TIMEOUT_MS = Number(process.env.CBE_LEGACY_TIMEOUT_MS ?? 5_500);
+
+const CBE_PROXY_URL = process.env.CBE_PROXY_URL?.trim() || null;
+
+function buildTokenAgent(): https.Agent {
+  if (CBE_PROXY_URL) {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { HttpsProxyAgent } = require('https-proxy-agent');
+    const maskedProxy = CBE_PROXY_URL.replace(/:([^@/]+)@/, ':***@');
+    logger.info(`[CBE] Using CBE_PROXY_URL for token endpoint: ${maskedProxy}`);
+    return new HttpsProxyAgent(CBE_PROXY_URL);
+  }
+  return new https.Agent({ keepAlive: true });
+}
+
+function buildLegacyAgent(): https.Agent {
+  if (CBE_PROXY_URL) {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { HttpsProxyAgent } = require('https-proxy-agent');
+    return new HttpsProxyAgent(CBE_PROXY_URL, { rejectUnauthorized: false });
+  }
+  return new https.Agent({ rejectUnauthorized: false, keepAlive: true });
+}
 
 // Keep-alive agents — reuses TCP connections across requests (saves ~300 ms handshake)
-const tokenAgent  = new https.Agent({ keepAlive: true });
-const legacyAgent = new https.Agent({ rejectUnauthorized: false, keepAlive: true });
+const tokenAgent  = buildTokenAgent();
+const legacyAgent = buildLegacyAgent();
 
 // ── Token-endpoint circuit breaker ────────────────────────────────────────────
 // Tracks consecutive network-level failures (ECONNABORTED, ETIMEDOUT, etc.).
 // After CIRCUIT_OPEN_THRESHOLD failures, the breaker opens for CIRCUIT_RESET_MS.
 // While open, callers skip the token fetch and receive FAILED_UPSTREAM immediately,
 // saving TOKEN_TIMEOUT_MS × accounts of dead-wait time per request.
-const CIRCUIT_OPEN_THRESHOLD = 1;  // open after the first network failure
+const CIRCUIT_OPEN_THRESHOLD = 3;  // tolerate transient single-request blips
 const CIRCUIT_RESET_MS       = 60_000; // stay open for 60 s then auto-reset
 
 let _circuitFailures  = 0;

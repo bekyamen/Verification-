@@ -153,6 +153,20 @@ function buildTestDb() {
         }
         return null;
       },
+      findFirst: async ({ where }: any = {}) => {
+        for (const v of state.billingPayments.values()) {
+          if (where?.provider && v.provider !== where.provider) continue;
+          if (where?.txnReference?.equals) {
+            const cmp =
+              where.txnReference.mode === 'insensitive'
+                ? v.txnReference.toLowerCase() === String(where.txnReference.equals).toLowerCase()
+                : v.txnReference === where.txnReference.equals;
+            if (!cmp) continue;
+          }
+          return { ...v };
+        }
+        return null;
+      },
       findMany: async ({ where }: any = {}) => {
         return Array.from(state.billingPayments.values())
           .filter((p) => {
@@ -189,7 +203,11 @@ function buildTestDb() {
         for (const [k, v] of state.billingPayments.entries()) {
           if (v.id === where.id) {
             const next = { ...v, ...data };
-            state.billingPayments.set(k, next);
+            const nextKey = `${next.provider}:${next.txnReference}`;
+            if (nextKey !== k) {
+              state.billingPayments.delete(k);
+            }
+            state.billingPayments.set(nextKey, next);
             return { ...next };
           }
         }
@@ -710,5 +728,104 @@ describe('Manual Payment Submission + Automatic Verification', () => {
     assert.equal(sixth.ok, false);
     assert.equal(sixth.statusCode, 429);
     assert.equal(sixth.code, 'PAYMENT_ATTEMPT_LIMIT_REACHED');
+  });
+
+  it('preserves exact mixed case for CBE v2 receipt links/tokens and activates BASIC 250 ETB immediately', async () => {
+    const t0 = new Date('2026-12-02T10:00:00Z');
+    const mixedCaseToken = 'v2-hfHCxOnpnN6xwckswwLw';
+
+    const fromUrl = extractBillingProof(`https://mbreceipt.cbe.com.et/${mixedCaseToken}`, 'CBE');
+    assert.equal(fromUrl.ok, true);
+    if (fromUrl.ok) {
+      assert.equal(fromUrl.provider, 'CBE');
+      assert.equal(fromUrl.txnReference, mixedCaseToken);
+    }
+
+    const fromBareWrongProvider = extractBillingProof(mixedCaseToken, 'TELEBIRR');
+    assert.equal(fromBareWrongProvider.ok, true);
+    if (fromBareWrongProvider.ok) {
+      assert.equal(fromBareWrongProvider.provider, 'CBE');
+      assert.equal(fromBareWrongProvider.txnReference, mixedCaseToken);
+      assert.equal(fromBareWrongProvider.switchedFromSelected, true);
+    }
+
+    let seenRef = '';
+    const subRes = await verifyAndApplyBillingPayment({
+      organizationId: 'org-v2',
+      userId: 'user-v2',
+      kind: 'SUBSCRIPTION',
+      targetCode: 'BASIC',
+      billingCycleMonths: 1,
+      provider: 'CBE',
+      proofText: `Paid via https://mbreceipt.cbe.com.et/${mixedCaseToken}`,
+      now: t0,
+      verifierFn: async ({ txnReference }) => {
+        seenRef = txnReference;
+        return {
+          status: 'VERIFIED',
+          amountExtracted: 250,
+          receiverAccount: '1000554433221',
+          date: t0,
+          reference: txnReference,
+        };
+      },
+    });
+
+    assert.equal(seenRef, mixedCaseToken);
+    assert.equal(subRes.ok, true);
+    assert.equal(subRes.statusCode, 200);
+    assert.equal(subRes.balance?.planCode, 'BASIC');
+  });
+
+  it('automatically re-verifies PENDING or ESCALATED payment when re-submitted by same user', async () => {
+    const t0 = new Date('2026-12-02T11:00:00Z');
+    const orgId = 'org-escalated-retry';
+    const userId = 'user-escalated-retry';
+    const mixedCaseToken = 'v2-hfHCxOnpnN6xwckswwLw';
+
+    // Simulate an existing ESCALATED record previously stuck under uppercased V2-...
+    const stuck = await db.txClient.billingPayment.create({
+      data: {
+        organizationId: orgId,
+        userId,
+        kind: 'SUBSCRIPTION',
+        targetCode: 'BASIC',
+        billingCycleMonths: 1,
+        amountEtb: 0,
+        requiredAmountEtb: 250,
+        provider: 'CBE',
+        txnReference: mixedCaseToken.toUpperCase(),
+        receiverAccount: '1000*****3221',
+        status: 'ESCALATED',
+        verificationResult: 'FAILED_UPSTREAM',
+        retryCount: 3,
+      },
+    });
+
+    const retried = await verifyAndApplyBillingPayment({
+      organizationId: orgId,
+      userId,
+      kind: 'SUBSCRIPTION',
+      targetCode: 'BASIC',
+      billingCycleMonths: 1,
+      provider: 'CBE',
+      proofText: mixedCaseToken,
+      now: new Date(t0.getTime() + 5 * 60_000),
+      verifierFn: async ({ txnReference }) => ({
+        status: 'VERIFIED',
+        amountExtracted: 250,
+        receiverAccount: '1000554433221',
+        date: t0,
+        reference: txnReference,
+      }),
+    });
+
+    assert.equal(retried.ok, true);
+    assert.equal(retried.statusCode, 200);
+    assert.equal(retried.paymentId, stuck.id);
+    assert.equal(retried.balance?.planCode, 'BASIC');
+    const updatedRow = await db.txClient.billingPayment.findUnique({ where: { id: stuck.id } });
+    assert.equal(updatedRow?.status, 'VERIFIED');
+    assert.equal(updatedRow?.txnReference, mixedCaseToken);
   });
 });

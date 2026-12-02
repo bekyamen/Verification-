@@ -135,25 +135,41 @@ function extractCbeReference(input: string): string | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
 
-  // 1. CBE receipt URL (?id=FT...)
+  // 1. CBE legacy receipt URL (?id=FT...)
   const urlMatch = trimmed.match(/apps\.cbe\.com\.et(?::\d+)?\/?\?id=([A-Za-z0-9]+)/i);
   if (urlMatch?.[1]) {
     return urlMatch[1].toUpperCase();
   }
 
-  // 2. Standard CBE FT transaction reference anywhere in text/SMS
+  // 2. CBE mobile receipt URL (mbreceipt / mbreciept) — tokens are CASE-SENSITIVE!
+  const mbReceiptMatch = trimmed.match(
+    /https?:\/\/(?:mbreciept|mbreceipt)\.cbe\.com\.et\/([A-Za-z0-9_-]{12,60})/i
+  );
+  if (mbReceiptMatch?.[1]) {
+    return mbReceiptMatch[1];
+  }
+
+  // 3. CBE v2 token anywhere in text/SMS (e.g. v2-hfHCxHB8wsoQ4CTceO2v) — CASE-SENSITIVE!
+  const v2TokenMatch = trimmed.match(/\b(v2-[A-Za-z0-9_-]{10,60})\b/i);
+  if (v2TokenMatch?.[1]) {
+    return v2TokenMatch[1];
+  }
+
+  // 4. Standard CBE FT transaction reference anywhere in text/SMS
   const ftMatch = trimmed.match(/\b(FT[A-Z0-9]{8,14})\b/i);
   if (ftMatch?.[1]) {
     return ftMatch[1].toUpperCase();
   }
 
-  // 3. Single token fallback via dissectPayload when explicitly CBE-shaped
+  // 5. Single token fallback via dissectPayload when explicitly CBE-shaped
   const dissected = dissectPayload(trimmed);
   if (dissected.provider === 'CBE' && dissected.txnReference) {
-    return dissected.txnReference.toUpperCase();
+    return /^v2-/i.test(dissected.txnReference) || dissected.txnReference.length >= 16
+      ? dissected.txnReference
+      : dissected.txnReference.toUpperCase();
   }
 
-  // 4. Bare single-line reference (no spaces, not telebirr URL)
+  // 6. Bare single-line reference (no spaces, not telebirr URL)
   if (
     !/\s/.test(trimmed) &&
     !/ethiotelecom|telebirr/i.test(trimmed) &&
@@ -169,6 +185,11 @@ function extractCbeReference(input: string): string | null {
 function extractTelebirrReference(input: string): string | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
+
+  // Never treat CBE v2 tokens or mbreceipt links as Telebirr references
+  if (/mbrecie?pt\.cbe\.com\.et/i.test(trimmed) || /(?:^|\s)v2-[A-Za-z0-9_-]{10,60}/i.test(trimmed)) {
+    return null;
+  }
 
   // 1. Telebirr receipt URL
   const urlMatch = trimmed.match(/transactioninfo\.ethiotelecom\.et\/receipt\/([A-Za-z0-9]+)/i);

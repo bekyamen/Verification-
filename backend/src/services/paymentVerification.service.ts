@@ -52,14 +52,18 @@ export interface BillingVerifierFn {
   (params: {
     provider: PaymentProvider;
     txnReference: string;
+    rawText?: string;
     expectedAmount: number;
     registeredAccounts: Array<{ accountNumber: string; accountHolderName: string }>;
   }): Promise<BillingVerificationPayload>;
 }
 
+const waitMs = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 export const defaultBillingVerifier: BillingVerifierFn = async ({
   provider,
   txnReference,
+  rawText,
   expectedAmount,
   registeredAccounts,
 }) => {
@@ -81,15 +85,23 @@ export const defaultBillingVerifier: BillingVerifierFn = async ({
     updatedById: null,
   })) as any;
 
-  const res = await verifier.verify({
+  const verifyInput = {
     branchId: 'platform-billing',
     cashierId: 'platform-billing',
     provider,
     txnReference,
+    rawText,
     expectedAmount,
     registeredAccounts: fakeAccounts,
     skipQuota: true,
-  });
+  };
+
+  let res = await verifier.verify(verifyInput);
+  // Perform one fast inline retry on transient bank network glitches so checkout finishes in seconds.
+  if (res.status === 'FAILED_UPSTREAM') {
+    await waitMs(450);
+    res = await verifier.verify(verifyInput);
+  }
 
   return {
     status: res.status,
@@ -674,9 +686,24 @@ async function _verifyAndApplyBillingPaymentImpl(
   }
 
   // 4. Duplicate reference pre-check (one claim per provider+txnReference globally)
-  const existing = await prisma.billingPayment.findUnique({
+  let existing = await prisma.billingPayment.findUnique({
     where: { provider_txnReference: { provider: effectiveProvider, txnReference: cleanRef } },
   });
+  if (
+    !existing &&
+    effectiveProvider === 'CBE' &&
+    /^v2-/i.test(cleanRef) &&
+    typeof prisma.billingPayment.findFirst === 'function'
+  ) {
+    existing = await prisma.billingPayment.findFirst({
+      where: {
+        provider: effectiveProvider,
+        txnReference: { equals: cleanRef, mode: 'insensitive' },
+      },
+    });
+  }
+
+  let retryingPaymentId: string | null = null;
   if (existing) {
     if (existing.userId !== input.userId || existing.organizationId !== input.organizationId) {
       await prisma.auditLog.create({
@@ -719,33 +746,24 @@ async function _verifyAndApplyBillingPaymentImpl(
     }
 
     if (existing.status === 'PENDING' || existing.status === 'ESCALATED') {
+      // Allow immediate automatic re-verification against the bank/provider instead of forcing admin approval.
+      retryingPaymentId = existing.id;
+    } else {
+      await recordFailedAttempt({
+        organizationId: input.organizationId,
+        userId: input.userId,
+        provider: effectiveProvider,
+        reason: 'Reference already used by same account',
+        code: 'DUPLICATE_PAYMENT_REFERENCE',
+        now,
+      });
       return {
         ok: false,
-        pending: true,
-        statusCode: 202,
-        code: existing.status,
-        paymentId: existing.id,
-        message:
-          existing.status === 'ESCALATED'
-            ? 'This payment is currently escalated for admin review.'
-            : 'This payment is already queued for automatic verification retries.',
+        statusCode: 409,
+        code: 'DUPLICATE_PAYMENT_REFERENCE',
+        message: 'This transaction reference has already been submitted.',
       };
     }
-
-    await recordFailedAttempt({
-      organizationId: input.organizationId,
-      userId: input.userId,
-      provider: effectiveProvider,
-      reason: 'Reference already used by same account',
-      code: 'DUPLICATE_PAYMENT_REFERENCE',
-      now,
-    });
-    return {
-      ok: false,
-      statusCode: 409,
-      code: 'DUPLICATE_PAYMENT_REFERENCE',
-      message: 'This transaction reference has already been submitted.',
-    };
   }
 
   // 5. Verify automatically against provider
@@ -756,6 +774,7 @@ async function _verifyAndApplyBillingPaymentImpl(
     verification = await verifier({
       provider: effectiveProvider,
       txnReference: cleanRef,
+      rawText: rawProof,
       expectedAmount: remainingNeeded,
       registeredAccounts: [
         { accountNumber: platformAccount.accountNumber, accountHolderName: platformAccount.accountHolderName },
@@ -774,33 +793,41 @@ async function _verifyAndApplyBillingPaymentImpl(
     switchedFromSelected: extracted.switchedFromSelected,
   });
 
-  // 6. Edge Case: Provider lookup failed / timed out -> save PENDING for auto-retry
+  // 6. Edge Case: Provider lookup failed / timed out -> save/update PENDING for immediate retry or background auto-retry
   if (verification.status === 'FAILED_UPSTREAM') {
     try {
-      const pendingPayment = await prisma.billingPayment.create({
-        data: {
-          organizationId: input.organizationId,
-          userId: input.userId,
-          purchaseIntentId: intentRecord?.id ?? null,
-          purchaseStartedAt: purchaseStartedAt ?? null,
-          kind,
-          targetCode,
-          billingCycleMonths,
-          amountEtb: 0,
-          requiredAmountEtb,
-          provider: effectiveProvider,
-          txnReference: cleanRef,
-          receiverAccount: maskAccount(platformAccount.accountNumber),
-          status: 'PENDING',
-          verificationResult: 'FAILED_UPSTREAM',
-          rawResponseSanitized: sanitizedRaw,
-          rejectionReason: scrubSensitiveNumbers(verification.message) || 'Provider lookup timed out',
-          retryCount: 0,
-          nextRetryAt: new Date(now.getTime() + getPendingPaymentRetryDelayMs()),
-          createdAt: now,
-          updatedAt: now,
-        },
-      });
+      const pendingData = {
+        purchaseIntentId: intentRecord?.id ?? null,
+        purchaseStartedAt: purchaseStartedAt ?? null,
+        kind,
+        targetCode,
+        billingCycleMonths,
+        amountEtb: 0,
+        requiredAmountEtb,
+        provider: effectiveProvider,
+        txnReference: cleanRef,
+        receiverAccount: maskAccount(platformAccount.accountNumber),
+        status: 'PENDING' as const,
+        verificationResult: 'FAILED_UPSTREAM',
+        rawResponseSanitized: sanitizedRaw,
+        rejectionReason: scrubSensitiveNumbers(verification.message) || 'Provider lookup timed out',
+        nextRetryAt: new Date(now.getTime() + getPendingPaymentRetryDelayMs()),
+        updatedAt: now,
+      };
+      const pendingPayment = retryingPaymentId
+        ? await prisma.billingPayment.update({
+            where: { id: retryingPaymentId },
+            data: pendingData,
+          })
+        : await prisma.billingPayment.create({
+            data: {
+              organizationId: input.organizationId,
+              userId: input.userId,
+              ...pendingData,
+              retryCount: 0,
+              createdAt: now,
+            },
+          });
       return {
         ok: false,
         pending: true,
@@ -811,7 +838,7 @@ async function _verifyAndApplyBillingPaymentImpl(
         switchedFromSelected: extracted.switchedFromSelected,
         fallbackNotice: extracted.fallbackNotice,
         message:
-          'Provider lookup is temporarily unavailable. Your payment reference has been saved as PENDING and will be verified automatically shortly.',
+          'We could not reach the bank right now. Your payment reference is saved and will retry automatically — or tap Verify my payment again in a few seconds.',
       };
     } catch (err: any) {
       if (isUniqueConstraintError(err)) {
@@ -870,6 +897,19 @@ async function _verifyAndApplyBillingPaymentImpl(
         details: evaluation.message,
       });
     }
+    if (retryingPaymentId) {
+      await prisma.billingPayment.update({
+        where: { id: retryingPaymentId },
+        data: {
+          txnReference: cleanRef,
+          status: 'REJECTED',
+          verificationResult: evaluation.code,
+          rawResponseSanitized: evaluation.rawSanitized,
+          rejectionReason: scrubSensitiveNumbers(evaluation.message),
+          updatedAt: now,
+        },
+      });
+    }
     return {
       ok: false,
       statusCode: 400,
@@ -911,28 +951,36 @@ async function _verifyAndApplyBillingPaymentImpl(
           intentId = createdIntent.id;
         }
 
-        const payment = await tx.billingPayment.create({
-          data: {
-            organizationId: input.organizationId,
-            userId: input.userId,
-            purchaseIntentId: intentId,
-            purchaseStartedAt: purchaseStartedAt ?? null,
-            kind,
-            targetCode,
-            billingCycleMonths,
-            amountEtb: evaluation.paidEtb,
-            requiredAmountEtb,
-            provider: effectiveProvider,
-            txnReference: cleanRef,
-            receiverAccount: evaluation.receiverMasked,
-            status: 'UNDERPAID',
-            verificationResult: 'UNDERPAID',
-            rawResponseSanitized: evaluation.rawSanitized,
-            rejectionReason: `Underpaid by ${shortfallEtb} ETB`,
-            createdAt: now,
-            updatedAt: now,
-          },
-        });
+        const underpaidData = {
+          purchaseIntentId: intentId,
+          purchaseStartedAt: purchaseStartedAt ?? null,
+          kind,
+          targetCode,
+          billingCycleMonths,
+          amountEtb: evaluation.paidEtb,
+          requiredAmountEtb,
+          provider: effectiveProvider,
+          txnReference: cleanRef,
+          receiverAccount: evaluation.receiverMasked,
+          status: 'UNDERPAID' as const,
+          verificationResult: 'UNDERPAID',
+          rawResponseSanitized: evaluation.rawSanitized,
+          rejectionReason: `Underpaid by ${shortfallEtb} ETB`,
+          updatedAt: now,
+        };
+        const payment = retryingPaymentId
+          ? await tx.billingPayment.update({
+              where: { id: retryingPaymentId },
+              data: underpaidData,
+            })
+          : await tx.billingPayment.create({
+              data: {
+                organizationId: input.organizationId,
+                userId: input.userId,
+                ...underpaidData,
+                createdAt: now,
+              },
+            });
 
         await tx.auditLog.create({
           data: {
@@ -988,29 +1036,38 @@ async function _verifyAndApplyBillingPaymentImpl(
   let txResult: { payment: any; balance: QuotaBalanceSummary };
   try {
     txResult = await prisma.$transaction(async (tx) => {
-      const payment = await tx.billingPayment.create({
-        data: {
-          organizationId: input.organizationId,
-          userId: input.userId,
-          purchaseIntentId: intentRecord?.id ?? null,
-          purchaseStartedAt: purchaseStartedAt ?? null,
-          kind,
-          targetCode,
-          billingCycleMonths,
-          amountEtb: evaluation.paidEtb,
-          requiredAmountEtb,
-          provider: effectiveProvider,
-          txnReference: cleanRef,
-          receiverAccount: evaluation.receiverMasked,
-          status: 'VERIFIED',
-          verificationResult: 'VERIFIED',
-          rawResponseSanitized: evaluation.rawSanitized,
-          verifiedByUserId: input.userId,
-          verifiedAt: now,
-          createdAt: now,
-          updatedAt: now,
-        },
-      });
+      const verifiedData = {
+        purchaseIntentId: intentRecord?.id ?? null,
+        purchaseStartedAt: purchaseStartedAt ?? null,
+        kind,
+        targetCode,
+        billingCycleMonths,
+        amountEtb: evaluation.paidEtb,
+        requiredAmountEtb,
+        provider: effectiveProvider,
+        txnReference: cleanRef,
+        receiverAccount: evaluation.receiverMasked,
+        status: 'VERIFIED' as const,
+        verificationResult: 'VERIFIED',
+        rawResponseSanitized: evaluation.rawSanitized,
+        rejectionReason: null,
+        verifiedByUserId: input.userId,
+        verifiedAt: now,
+        updatedAt: now,
+      };
+      const payment = retryingPaymentId
+        ? await tx.billingPayment.update({
+            where: { id: retryingPaymentId },
+            data: verifiedData,
+          })
+        : await tx.billingPayment.create({
+            data: {
+              organizationId: input.organizationId,
+              userId: input.userId,
+              ...verifiedData,
+              createdAt: now,
+            },
+          });
 
       if (intentRecord?.id) {
         await tx.billingPayment.updateMany({

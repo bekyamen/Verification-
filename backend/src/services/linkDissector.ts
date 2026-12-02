@@ -176,6 +176,20 @@ export const dissectPayload = (input: string): NormalizedPayload => {
     return normalized as NormalizedPayload;
   }
   
+  // CBE v2 receipt link or standalone v2- token (case-sensitive!)
+  const cbeV2UrlMatch = text.match(/https?:\/\/(?:mbreciept|mbreceipt)\.cbe\.com\.et\/([A-Za-z0-9_-]{12,60})/i);
+  const cbeV2TokenMatch = text.match(/\b(v2-[A-Za-z0-9_-]{10,60})\b/i);
+  if (cbeV2UrlMatch?.[1] || cbeV2TokenMatch?.[1]) {
+    normalized.provider = 'CBE';
+    if (!normalized.txnReference) {
+      normalized.txnReference = cbeV2UrlMatch?.[1] || cbeV2TokenMatch![1];
+    }
+    if (!normalized.receivingAccount) {
+      normalized.receivingAccount = (upperText.match(/\b(1000\d{9}|100\d{8,11})\b/))?.[0] || undefined;
+    }
+    return normalized as NormalizedPayload;
+  }
+
   if (normalized.provider === 'CBE' || upperText.includes('CBE') || upperText.includes('COMMERCIAL BANK')) {
     normalized.provider = 'CBE';
     const cbeRefMatch = upperText.match(/\b(FT[A-Z0-9]{8,14})\b/);
