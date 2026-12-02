@@ -68,6 +68,17 @@ export class TelebirrVerifier implements ProviderVerifier {
         return { status: 'FAILED_UPSTREAM', amountExtracted: 0, message: 'Telebirr verification returned no data.' };
       }
 
+      const txStatusRaw = (res.transactionStatus || '').trim();
+      if (txStatusRaw && /fail|cancel|declin|revers|pending|unpaid|error|reject/i.test(txStatusRaw)) {
+        return {
+          status: 'INVALID_RECEIPT',
+          amountExtracted: 0,
+          reference: res.receiptNo || payload.txnReference,
+          transactionStatus: txStatusRaw,
+          message: `Telebirr transaction status is "${txStatusRaw}" (not completed).`,
+        };
+      }
+
       // Try settledAmount first, then totalPaidAmount (some Telebirr page variants)
       const scrapedSettled = res.settledAmount ? parseFloat(res.settledAmount.replace(/,/g, '')) : 0;
       const scrapedTotal = res.totalPaidAmount ? parseFloat(res.totalPaidAmount.replace(/,/g, '')) : 0;
@@ -179,7 +190,8 @@ export class TelebirrVerifier implements ProviderVerifier {
           receiverAccount: receiverPhone || undefined,
           receiverName: receiverNameStr,
           payerName: res.payerName,
-          date: res.paymentDate ? new Date(res.paymentDate) : undefined,
+          date: txDate,
+          transactionStatus: txStatusRaw || undefined,
           message: `Payment of ETB ${cleanAmt} to "${receiverNameStr}"${receiverPhone ? ` (${receiverPhone})` : ''} at TELEBIRR is not registered to your company. If this account is yours, add it in Accounts so future receipts can verify.`,
         };
       }
@@ -212,8 +224,10 @@ export class TelebirrVerifier implements ProviderVerifier {
         amountExtracted: parsedAmount > 0 ? parsedAmount : (payload.amount || 0),
         payerName: res.payerName || undefined,
         receiverAccount: receiverPhone || undefined,
-        date: res.paymentDate ? new Date(res.paymentDate) : undefined,
+        receiverName: receiverName || undefined,
+        date: txDate,
         reference: res.receiptNo || payload.txnReference,
+        transactionStatus: txStatusRaw || undefined,
         message: warningMessage,
       };
     } catch (e: any) {

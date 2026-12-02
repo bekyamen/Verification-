@@ -38,19 +38,22 @@ import prisma from '../utils/prisma';
 import logger from '../utils/logger';
 import { getOrganizationBalance } from '../services/quota.service';
 import {
-  submitPaymentAndApply,
   adminLookupOrganization,
   adminGrantFreeVerifications,
   adminChangePlan,
   adminAdjustBalance,
   adminGetUsageStats,
 } from '../services/billing.service';
-import { getPlanDefinition, getTopupPackDefinition, BillingCycleMonths } from '../config/plans';
+import { BillingCycleMonths } from '../config/plans';
 import {
   formatPlanStatusTelegram,
-  formatBuyCatalogTelegram,
   Lang,
 } from './billingMessages';
+import {
+  clearBillingProofSession,
+  handlePendingBillingProofText,
+  registerBillingWizard,
+} from './billingWizard';
 
 function isBotPlatformAdmin(fromId?: number): boolean {
   if (!fromId) return false;
@@ -521,12 +524,29 @@ export function createBot(): Bot {
   // ── /cancel — abort active wizard ──────────────────────────────────────────
   bot.command('cancel', async (ctx) => {
     const chatId = ctx.chat!.id;
-    if (wizardSessions.has(chatId)) {
-      clearWizard(chatId);
-      await ctx.reply('❌ Registration cancelled\\.', { parse_mode: 'MarkdownV2' });
-    } else {
-      await ctx.reply('Nothing to cancel\\.', { parse_mode: 'MarkdownV2' });
-    }
+    const hadWizard = wizardSessions.has(chatId);
+    if (hadWizard) clearWizard(chatId);
+    clearBillingProofSession(chatId);
+    await ctx.reply('❌ Cancelled\\.', { parse_mode: 'MarkdownV2' });
+  });
+
+  // Register interactive /buy, /pay, payment-proof callbacks & /admin_* payment commands
+  registerBillingWizard(bot, {
+    resolveUserContext: async (fromId) => {
+      const ctxUser = await resolveUserContext(fromId);
+      if (!ctxUser) return null;
+      const uRow = await prisma.user.findUnique({
+        where: { id: ctxUser.userId },
+        select: { preferredLanguage: true },
+      });
+      return {
+        userId: ctxUser.userId,
+        organizationId: ctxUser.organizationId,
+        isAdmin: ctxUser.isAdmin,
+        preferredLanguage: uRow?.preferredLanguage || 'both',
+      };
+    },
+    isBotPlatformAdmin,
   });
 
   // ── /manual PROVIDER TXN_REF [AMOUNT] ──────────────────────────────────────
@@ -758,6 +778,9 @@ export function createBot(): Bot {
 
     if (text.startsWith('/')) return;
 
+    // Intercept confirmation SMS / txn reference when user is in billing checkout flow
+    if (await handlePendingBillingProofText(ctx)) return;
+
     // Ignore contact cards, shared phone numbers, or "[ Contact ]" messages sent into chat
     if (
       /^\[\s*Contact\s*\]/i.test(text) ||
@@ -926,25 +949,6 @@ export function createBot(): Bot {
     }
   });
 
-  bot.command(['buy', 'topup', 'plans'], async (ctx) => {
-    const userCtx = await resolveUserContext(ctx.from?.id);
-    if (!userCtx) {
-      await sendRegisterPrompt(ctx, bot);
-      return;
-    }
-    try {
-      const userRow = await prisma.user.findUnique({
-        where: { id: userCtx.userId },
-        select: { preferredLanguage: true },
-      });
-      const lang = (userRow?.preferredLanguage as Lang) || 'both';
-      await ctx.reply(formatBuyCatalogTelegram(lang), { parse_mode: 'MarkdownV2' });
-    } catch (err: any) {
-      logger.error(`[telegram] /buy error: ${err.message}`);
-      await ctx.reply('🆘 Could not load plans right now\\.', { parse_mode: 'MarkdownV2' });
-    }
-  });
-
   bot.command('lang', async (ctx) => {
     const userCtx = await resolveUserContext(ctx.from?.id);
     if (!userCtx) {
@@ -962,62 +966,6 @@ export function createBot(): Bot {
     });
     const label = arg === 'am' ? 'አማርኛ \\(AM\\)' : arg === 'en' ? 'English \\(EN\\)' : 'EN \\+ AM';
     await ctx.reply(`✅ Language updated to ${label}`, { parse_mode: 'MarkdownV2' });
-  });
-
-  // /pay <CBE|TELEBIRR> <TXN_REF> <PLAN_OR_PACK_CODE> [1|3|12]
-  bot.command('pay', async (ctx) => {
-    const userCtx = await resolveUserContext(ctx.from?.id);
-    if (!userCtx) {
-      await sendRegisterPrompt(ctx, bot);
-      return;
-    }
-    if (!userCtx.isAdmin) {
-      await ctx.reply('🔒 Only business admins can purchase plans or top\\-up packs\\.', { parse_mode: 'MarkdownV2' });
-      return;
-    }
-
-    const args = ctx.match?.trim().split(/\s+/) ?? [];
-    if (args.length < 3) {
-      await ctx.reply(
-        `❌ Usage: \`/pay CBE FT26300XXXXX PACK_250\`\n` +
-        `Or for a plan: \`/pay TELEBIRR TXN12345 BASIC 3\``,
-        { parse_mode: 'MarkdownV2' }
-      );
-      return;
-    }
-
-    const provider = args[0].toUpperCase() as 'CBE' | 'TELEBIRR';
-    const txnReference = args[1].toUpperCase();
-    const targetCode = args[2].toUpperCase();
-    const cycleArg = args[3] ? parseInt(args[3], 10) : 1;
-
-    const isPack = Boolean(getTopupPackDefinition(targetCode));
-    const isPlan = Boolean(getPlanDefinition(targetCode));
-    if (!isPack && !isPlan) {
-      await ctx.reply('❌ Unknown plan or pack code\\. Use /buy to view valid codes\\.', { parse_mode: 'MarkdownV2' });
-      return;
-    }
-
-    await ctx.reply('⏳ Verifying your payment reference\\.\\.\\.', { parse_mode: 'MarkdownV2' });
-    const res = await submitPaymentAndApply({
-      organizationId: userCtx.organizationId,
-      userId: userCtx.userId,
-      kind: isPack ? 'TOPUP_PACK' : 'SUBSCRIPTION',
-      targetCode,
-      billingCycleMonths: ([1, 3, 12].includes(cycleArg) ? cycleArg : 1) as BillingCycleMonths,
-      provider,
-      txnReference,
-    });
-
-    if (!res.ok) {
-      await ctx.reply(`❌ ${escMd(res.error || 'Payment verification failed.')}`, { parse_mode: 'MarkdownV2' });
-      return;
-    }
-
-    await ctx.reply(
-      `✅ *Payment Confirmed\\!*\n\n${formatPlanStatusTelegram(res.balance!, 'both')}`,
-      { parse_mode: 'MarkdownV2' }
-    );
   });
 
   // ── Platform Admin Bot Commands ──────────────────────────────────────────

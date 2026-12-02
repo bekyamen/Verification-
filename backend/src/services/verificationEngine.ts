@@ -79,6 +79,7 @@ export interface ProviderVerificationResult {
   receiverName?: string;
   date?: Date;
   reference?: string;
+  transactionStatus?: string;
 }
 
 export interface ProviderVerifier {

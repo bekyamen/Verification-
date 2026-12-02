@@ -15,6 +15,7 @@ import { warmOcrWorkers, warmOcr } from './services/receiptParser.service';
 import { warmPdf } from './services/verifyCBE';
 import { startBot, stopBot, getTelegramWebhookMiddleware, TELEGRAM_WEBHOOK_PATH } from './telegram/bot';
 import { startQuotaScheduler, stopQuotaScheduler } from './services/quota.service';
+import { startPaymentRetryScheduler } from './services/paymentVerification.service';
 
 
 const app = express();
@@ -105,6 +106,7 @@ server = app.listen(port, () => {
   // Start Telegram bot (long-polling) alongside Express
   startBot();
   startQuotaScheduler();
+  startPaymentRetryScheduler();
 
   // ── Keep-alive ping (prevents Render free-tier spin-down) ────────────────
   // Render spins down free services after ~15 min of inactivity.

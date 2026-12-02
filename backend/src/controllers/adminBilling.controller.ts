@@ -10,7 +10,13 @@ import {
   adminChangePlan,
   adminAdjustBalance,
   adminGetUsageStats,
+  adminListPayments,
+  adminApprovePayment,
+  adminRejectPayment,
+  adminRefundPayment,
+  runPendingPaymentsRetryJob,
 } from '../services/billing.service';
+import { maskPhone } from '../services/paymentProofParser';
 import { runMonthlyResetJob, runPackExpiryJob } from '../services/quota.service';
 import { normalizePhone } from './auth.controller';
 
@@ -118,8 +124,10 @@ export const getAdminBillingUsers = async (req: Request, res: Response): Promise
           ...found,
           organization: {
             ...found.organization,
+            phone: maskPhone(found.organization.phone),
             users: found.organization.users.map((u: any) => ({
               ...u,
+              phone: maskPhone(u.phone),
               telegramId: u.telegramId ? u.telegramId.toString() : null,
             })),
           },
@@ -144,10 +152,11 @@ export const getAdminBillingUsers = async (req: Request, res: Response): Promise
     const items = orgs.map((o) => ({
       organizationId: o.id,
       organizationName: o.name,
-      phone: o.phone,
+      phone: maskPhone(o.phone),
       owner: o.users[0]
         ? {
             ...o.users[0],
+            phone: maskPhone(o.users[0].phone),
             telegramId: o.users[0].telegramId ? o.users[0].telegramId.toString() : null,
           }
         : null,
@@ -228,9 +237,84 @@ export const postAdminAdjustBalance = async (req: Request, res: Response): Promi
 
 export const postAdminRunJobs = async (_req: Request, res: Response): Promise<void> => {
   try {
-    const [resetRes, expiryRes] = await Promise.all([runMonthlyResetJob(), runPackExpiryJob()]);
-    res.status(200).json({ reset: resetRes, expiry: expiryRes });
+    const [resetRes, expiryRes, retryRes] = await Promise.all([
+      runMonthlyResetJob(),
+      runPackExpiryJob(),
+      runPendingPaymentsRetryJob(),
+    ]);
+    res.status(200).json({ reset: resetRes, expiry: expiryRes, paymentRetries: retryRes });
   } catch (err: any) {
     res.status(500).json({ error: 'Job execution failed', details: err.message });
+  }
+};
+
+export const getAdminBillingPayments = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const status = req.query.status ? String(req.query.status) : undefined;
+    const limit = req.query.limit ? parseInt(String(req.query.limit), 10) : 50;
+    const payments = await adminListPayments({ status, limit });
+    res.status(200).json({ payments });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to load billing payments', details: err.message });
+  }
+};
+
+export const postAdminApprovePayment = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const id = String(req.params.id || '').trim();
+    const note = req.body?.note ? String(req.body.note).trim() : undefined;
+    const actor = (req as any).adminActor as JwtPayload | undefined;
+    const result = await adminApprovePayment({
+      paymentId: id,
+      actorUserId: actor?.userId,
+      note,
+    });
+    if (!result.ok) {
+      res.status(result.statusCode).json({ error: result.message });
+      return;
+    }
+    res.status(200).json({ message: 'Payment approved and package activated.', balance: result.balance });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to approve payment', details: err.message });
+  }
+};
+
+export const postAdminRejectPayment = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const id = String(req.params.id || '').trim();
+    const reason = String(req.body?.reason || '').trim() || 'Rejected by platform admin';
+    const actor = (req as any).adminActor as JwtPayload | undefined;
+    const result = await adminRejectPayment({
+      paymentId: id,
+      actorUserId: actor?.userId,
+      reason,
+    });
+    if (!result.ok) {
+      res.status(result.statusCode).json({ error: result.message });
+      return;
+    }
+    res.status(200).json({ message: 'Payment rejected.' });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to reject payment', details: err.message });
+  }
+};
+
+export const postAdminRefundPayment = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const id = String(req.params.id || '').trim();
+    const reason = String(req.body?.reason || '').trim() || 'Refunded by platform admin';
+    const actor = (req as any).adminActor as JwtPayload | undefined;
+    const result = await adminRefundPayment({
+      paymentId: id,
+      actorUserId: actor?.userId,
+      reason,
+    });
+    if (!result.ok) {
+      res.status(result.statusCode).json({ error: result.message });
+      return;
+    }
+    res.status(200).json({ message: 'Payment refunded and balance adjusted.', balance: result.balance });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Failed to refund payment', details: err.message });
   }
 };

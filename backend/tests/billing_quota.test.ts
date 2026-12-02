@@ -27,6 +27,7 @@ interface InMemoryState {
   creditPacks: Map<string, any>;
   usageLedger: any[];
   billingPayments: Map<string, any>;
+  purchaseIntents: Map<string, any>;
   auditLogs: any[];
   freeTierClaims: Map<string, any>;
   users: Map<string, any>;
@@ -40,6 +41,7 @@ function createInMemoryDb() {
     creditPacks: new Map(),
     usageLedger: [],
     billingPayments: new Map(),
+    purchaseIntents: new Map(),
     auditLogs: [],
     freeTierClaims: new Map(),
     users: new Map(),
@@ -170,14 +172,36 @@ function createInMemoryDb() {
         return { count };
       },
     },
+    purchaseIntent: {
+      findUnique: async ({ where }: any) => state.purchaseIntents.get(where.id) ?? null,
+      create: async ({ data }: any) => {
+        const rec = { id: nextId('intent'), createdAt: new Date(), updatedAt: new Date(), ...data };
+        state.purchaseIntents.set(rec.id, rec);
+        return { ...rec };
+      },
+      update: async ({ where, data }: any) => {
+        const cur = state.purchaseIntents.get(where.id);
+        if (!cur) throw new Error('PurchaseIntent not found');
+        const next = { ...cur, ...data };
+        state.purchaseIntents.set(where.id, next);
+        return { ...next };
+      },
+    },
     billingPayment: {
       findUnique: async ({ where }: any) => {
+        if (where.id) {
+          for (const v of state.billingPayments.values()) {
+            if (v.id === where.id) return v;
+          }
+          return null;
+        }
         if (where.provider_txnReference) {
           const k = `${where.provider_txnReference.provider}:${where.provider_txnReference.txnReference}`;
           return state.billingPayments.get(k) ?? null;
         }
         return null;
       },
+      findMany: async () => Array.from(state.billingPayments.values()),
       create: async ({ data }: any) => {
         const k = `${data.provider}:${data.txnReference}`;
         if (state.billingPayments.has(k)) {
@@ -185,12 +209,40 @@ function createInMemoryDb() {
           err.code = 'P2002';
           throw err;
         }
-        const rec = { id: nextId('pay'), createdAt: new Date(), ...data };
+        const rec = { id: nextId('pay'), createdAt: new Date(), updatedAt: new Date(), ...data };
         state.billingPayments.set(k, rec);
         return { ...rec };
       },
+      update: async ({ where, data }: any) => {
+        for (const [k, v] of state.billingPayments.entries()) {
+          if (v.id === where.id) {
+            const next = { ...v, ...data };
+            state.billingPayments.set(k, next);
+            return { ...next };
+          }
+        }
+        throw new Error('Payment not found');
+      },
+      updateMany: async ({ where, data }: any) => {
+        let count = 0;
+        for (const [k, v] of state.billingPayments.entries()) {
+          if (where.purchaseIntentId && v.purchaseIntentId !== where.purchaseIntentId) continue;
+          if (where.status && v.status !== where.status) continue;
+          state.billingPayments.set(k, { ...v, ...data });
+          count++;
+        }
+        return { count };
+      },
     },
     auditLog: {
+      count: async ({ where }: any = {}) => {
+        return state.auditLogs.filter((l) => {
+          if (where?.targetUserId && l.targetUserId !== where.targetUserId) return false;
+          if (where?.action && l.action !== where.action) return false;
+          if (where?.createdAt?.gte && new Date(l.createdAt) < where.createdAt.gte) return false;
+          return true;
+        }).length;
+      },
       create: async ({ data }: any) => {
         const rec = { id: nextId('audit'), createdAt: new Date(), ...data };
         state.auditLogs.push(rec);
@@ -262,6 +314,7 @@ describe('Plans, Usage Limits & Top-Up Billing System', () => {
     saved.creditPack = prisma.creditPack;
     saved.usageLedger = prisma.usageLedger;
     saved.billingPayment = prisma.billingPayment;
+    saved.purchaseIntent = (prisma as any).purchaseIntent;
     saved.auditLog = prisma.auditLog;
     saved.freeTierClaim = prisma.freeTierClaim;
     saved.user = prisma.user;
@@ -275,6 +328,7 @@ describe('Plans, Usage Limits & Top-Up Billing System', () => {
     (prisma as any).creditPack = db.txClient.creditPack;
     (prisma as any).usageLedger = db.txClient.usageLedger;
     (prisma as any).billingPayment = db.txClient.billingPayment;
+    (prisma as any).purchaseIntent = db.txClient.purchaseIntent;
     (prisma as any).auditLog = db.txClient.auditLog;
     (prisma as any).freeTierClaim = db.txClient.freeTierClaim;
     (prisma as any).user = db.txClient.user;
@@ -282,6 +336,11 @@ describe('Plans, Usage Limits & Top-Up Billing System', () => {
 
     delete process.env.ALLOW_SUBSCRIPTION_ROLLOVER;
     delete process.env.TOPUP_EXPIRY_MONTHS;
+    process.env.BILLING_CBE_ACCOUNT = '1000554433221';
+    process.env.BILLING_CBE_HOLDER = 'Paycheck Billing';
+    process.env.BILLING_TELEBIRR_ACCOUNT = '0911223344';
+    process.env.BILLING_TELEBIRR_HOLDER = 'Paycheck Billing';
+    delete process.env.TELEGRAM_BOT_TOKEN;
   });
 
   afterEach(() => {
@@ -290,6 +349,7 @@ describe('Plans, Usage Limits & Top-Up Billing System', () => {
     (prisma as any).creditPack = saved.creditPack;
     (prisma as any).usageLedger = saved.usageLedger;
     (prisma as any).billingPayment = saved.billingPayment;
+    (prisma as any).purchaseIntent = saved.purchaseIntent;
     (prisma as any).auditLog = saved.auditLog;
     (prisma as any).freeTierClaim = saved.freeTierClaim;
     (prisma as any).user = saved.user;
@@ -579,10 +639,13 @@ describe('Plans, Usage Limits & Top-Up Billing System', () => {
     const userId = 'usr-pay-1';
     db.state.users.set(userId, { id: userId, organizationId: orgId, role: 'OWNER' });
 
-    const mockVerifier = async ({ txnReference, expectedAmount }: any) => ({
+    const mockVerifier = async ({ txnReference, expectedAmount, registeredAccounts }: any) => ({
       status: 'VERIFIED',
       amountExtracted: expectedAmount,
       reference: txnReference,
+      receiverAccount: registeredAccounts?.[0]?.accountNumber || '1000123456789',
+      date: new Date(),
+      transactionStatus: 'Completed',
     });
 
     // 1. Purchase top-up pack PACK_250 (250 ETB -> 330 verifications)

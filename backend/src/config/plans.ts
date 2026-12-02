@@ -239,3 +239,23 @@ export function addMonths(date: Date, months: number): Date {
   d.setUTCMonth(d.getUTCMonth() + months);
   return d;
 }
+
+export function getPaymentMaxAgeHours(): number {
+  const parsed = Number(process.env.PAYMENT_MAX_AGE_HOURS);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 24;
+}
+
+export function getMaxFailedPaymentAttemptsPerHour(): number {
+  const parsed = Number(process.env.PAYMENT_MAX_FAILED_ATTEMPTS_PER_HOUR);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 5;
+}
+
+export function getPendingPaymentMaxRetries(): number {
+  const parsed = Number(process.env.PAYMENT_PENDING_MAX_RETRIES);
+  return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : 3;
+}
+
+export function getPendingPaymentRetryDelayMs(): number {
+  const parsed = Number(process.env.PAYMENT_PENDING_RETRY_MS);
+  return Number.isFinite(parsed) && parsed >= 1000 ? parsed : 120_000;
+}

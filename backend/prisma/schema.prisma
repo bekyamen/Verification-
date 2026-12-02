@@ -21,6 +21,7 @@ model Organization {
   creditPacks            CreditPack[]
   usageLedger            UsageLedger[]
   billingPayments        BillingPayment[]
+  purchaseIntents        PurchaseIntent[]
 }
 
 model Branch {
@@ -253,26 +254,59 @@ model UsageLedger {
   @@map("usage_ledger")
 }
 
-model BillingPayment {
-  id                 String       @id @default(uuid())
-  organizationId     String       @map("organization_id")
-  userId             String       @map("user_id")
+model PurchaseIntent {
+  id                 String           @id @default(uuid())
+  organizationId     String           @map("organization_id")
+  userId             String           @map("user_id")
   kind               String
-  targetCode         String       @map("target_code")
-  billingCycleMonths Int          @default(1) @map("billing_cycle_months")
-  amountEtb          Int          @map("amount_etb")
-  provider           String
-  txnReference       String       @map("txn_reference")
-  status             String       @default("PENDING")
-  rejectionReason    String?      @map("rejection_reason")
-  verifiedByUserId   String?      @map("verified_by_user_id")
-  verifiedAt         DateTime?    @map("verified_at")
-  createdAt          DateTime     @default(now()) @map("created_at")
-  organization       Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  targetCode         String           @map("target_code")
+  billingCycleMonths Int              @default(1) @map("billing_cycle_months")
+  requiredAmountEtb  Int              @map("required_amount_etb")
+  paidAmountEtb      Int              @default(0) @map("paid_amount_etb")
+  status             String           @default("OPEN")
+  createdAt          DateTime         @default(now()) @map("created_at")
+  updatedAt          DateTime         @default(now()) @updatedAt @map("updated_at")
+  organization       Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  payments           BillingPayment[]
+
+  @@index([organizationId, status, createdAt])
+  @@index([userId, status, createdAt])
+  @@map("purchase_intents")
+}
+
+model BillingPayment {
+  id                   String          @id @default(uuid())
+  organizationId       String          @map("organization_id")
+  userId               String          @map("user_id")
+  purchaseIntentId     String?         @map("purchase_intent_id")
+  purchaseStartedAt    DateTime?       @map("purchase_started_at")
+  kind                 String
+  targetCode           String          @map("target_code")
+  billingCycleMonths   Int             @default(1) @map("billing_cycle_months")
+  amountEtb            Int             @map("amount_etb")
+  requiredAmountEtb    Int             @default(0) @map("required_amount_etb")
+  provider             String
+  txnReference         String          @map("txn_reference")
+  receiverAccount      String?         @map("receiver_account")
+  status               String          @default("PENDING")
+  verificationResult   String?         @map("verification_result")
+  rawResponseSanitized Json?           @map("raw_response_sanitized")
+  rejectionReason      String?         @map("rejection_reason")
+  retryCount           Int             @default(0) @map("retry_count")
+  nextRetryAt          DateTime?       @map("next_retry_at")
+  escalatedAt          DateTime?       @map("escalated_at")
+  verifiedByUserId     String?         @map("verified_by_user_id")
+  verifiedAt           DateTime?       @map("verified_at")
+  createdAt            DateTime        @default(now()) @map("created_at")
+  updatedAt            DateTime        @default(now()) @updatedAt @map("updated_at")
+  organization         Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  purchaseIntent       PurchaseIntent? @relation(fields: [purchaseIntentId], references: [id], onDelete: SetNull)
 
   @@unique([provider, txnReference])
   @@index([organizationId, createdAt])
+  @@index([status, nextRetryAt])
   @@index([status, createdAt])
+  @@index([purchaseIntentId])
   @@map("billing_payments")
 }
 

@@ -22,19 +22,14 @@ import {
   QuotaBalanceSummary,
 } from './quota.service';
 
-export interface BillingVerifierFn {
-  (params: {
-    provider: 'CBE' | 'TELEBIRR';
-    txnReference: string;
-    expectedAmount: number;
-    registeredAccounts: Array<{ accountNumber: string; accountHolderName: string }>;
-  }): Promise<{
-    status: string;
-    amountExtracted: number;
-    message?: string;
-    reference?: string;
-  }>;
-}
+import {
+  verifyAndApplyBillingPayment,
+  SubmitPaymentInput as EnhancedSubmitPaymentInput,
+  SubmitPaymentResult as EnhancedSubmitPaymentResult,
+  BillingVerifierFn as EnhancedBillingVerifierFn,
+} from './paymentVerification.service';
+
+export type BillingVerifierFn = EnhancedBillingVerifierFn;
 
 const defaultBillingVerifier: BillingVerifierFn = async ({
   provider,
@@ -102,7 +97,14 @@ export interface SubmitPaymentResult {
  * and atomically credits the organization's account.
  * Rejects duplicate payment references across the entire platform.
  */
-export async function submitPaymentAndApply(input: SubmitPaymentInput): Promise<SubmitPaymentResult> {
+export async function submitPaymentAndApply(
+  input: EnhancedSubmitPaymentInput
+): Promise<EnhancedSubmitPaymentResult> {
+  return verifyAndApplyBillingPayment(input);
+}
+
+// Legacy helper retained only for internal reference
+async function _legacySubmitPaymentAndApply(input: SubmitPaymentInput): Promise<SubmitPaymentResult> {
   const now = input.now ?? new Date();
   const provider = String(input.provider || '').trim().toUpperCase() as 'CBE' | 'TELEBIRR';
   if (provider !== 'CBE' && provider !== 'TELEBIRR') {
@@ -881,7 +883,20 @@ export async function adminGetUsageStats() {
     verificationsPerDay,
     flaggedAbuseUsers: flaggedUsers.map((u) => ({
       ...u,
+      phone: u.phone ? `${u.phone.slice(0, 4)}****${u.phone.slice(-2)}` : null,
       telegramId: u.telegramId ? u.telegramId.toString() : null,
     })),
   };
 }
+
+export {
+  createPurchaseIntent,
+  verifyAndApplyBillingPayment,
+  runPendingPaymentsRetryJob,
+  startPaymentRetryScheduler,
+  stopPaymentRetryScheduler,
+  adminListPayments,
+  adminApprovePayment,
+  adminRejectPayment,
+  adminRefundPayment,
+} from './paymentVerification.service';

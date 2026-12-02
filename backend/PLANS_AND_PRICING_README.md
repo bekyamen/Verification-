@@ -62,6 +62,12 @@ INTERNAL_INFRA_COST_ETB=0
 ADMIN_API_KEY=replace-with-strong-secret
 ADMIN_TELEGRAM_IDS=123456789
 ADMIN_PHONES=+251911000000
+
+# Manual Payment Verification & Anti-Abuse Limits
+PAYMENT_MAX_AGE_HOURS=24
+PAYMENT_MAX_FAILED_ATTEMPTS_PER_HOUR=5
+PAYMENT_PENDING_MAX_RETRIES=3
+PAYMENT_PENDING_RETRY_MS=120000
 ```
 
 ## 3. Price Visibility Guarantee
@@ -69,7 +75,13 @@ ADMIN_PHONES=+251911000000
 - Balances are always returned and displayed as **verifications left**.
 - Plans and packs are always displayed as **price + number of verifications** only.
 
-## 4. Database Migration
+## 4. Manual Submission + Automatic Payment Verification
+- `POST /api/billing/intent` starts a timestamped checkout session and returns platform receiving accounts.
+- `POST /api/billing/pay` (and Telegram `/buy` / `/pay`) accepts either a transaction reference or pasted confirmation SMS text, tries the alternate provider's parser once if mismatched, checks provider completion status, exact receiver match, recency (`PAYMENT_MAX_AGE_HOURS`), post-intent timing, and unique `(provider, txnReference)`.
+- Handles underpayment (multi-reference completion), overpayment (logged for admin), upstream timeouts (`PENDING` + automatic background retry + escalation after `PAYMENT_PENDING_MAX_RETRIES`), duplicate claims across users, and `5` failed attempts/hour rate limit.
+- Admin review endpoints (`GET /api/admin/billing/payments`, `POST /api/admin/billing/payments/:id/approve|reject|refund`) and bot commands (`/admin_payments`, `/admin_approve`, `/admin_reject`, `/admin_refund`) mask account/phone numbers.
+
+## 5. Database Migration
 Run Prisma migration before starting the server:
 ```bash
 cd backend
