@@ -1004,9 +1004,14 @@ function renderVerifyResult(result) {
   let titleText = 'Payment Verified!';
   let descText = 'Legitimate payment received in your designated account.';
 
+  const isQuotaExceeded = Boolean(
+    result.status === 'QUOTA_EXCEEDED' || result.code === 'QUOTA_EXCEEDED'
+  );
+
   const isSubscriptionExpired = Boolean(
-    result.code === 'SUBSCRIPTION_EXPIRED' ||
-    /subscription.*expired|credits?.*finished|renew.*subscription/i.test(result.message || '')
+    !isQuotaExceeded &&
+    (result.code === 'SUBSCRIPTION_EXPIRED' ||
+    /subscription.*expired|credits?.*finished|renew.*subscription/i.test(result.message || ''))
   );
 
   const isReceiptTooOld = Boolean(
@@ -1052,6 +1057,14 @@ function renderVerifyResult(result) {
     iconText = '🚨';
     titleText = 'Duplicate Receipt! / የተደገመ ደረሰኝ';
     descText = result.message || 'Warning: This receipt was already verified! Do NOT release goods.';
+    if (desc) desc.style.whiteSpace = 'pre-line';
+    haptic('error');
+  } else if (isQuotaExceeded) {
+    borderCol = '#ff453a';
+    bgCol = 'rgba(255, 69, 58, 0.14)';
+    iconText = '⛔';
+    titleText = 'Limit Reached / ገደብ አልቋል';
+    descText = result.message || 'Verification limit reached. Upgrade your plan or buy a top-up pack.';
     if (desc) desc.style.whiteSpace = 'pre-line';
     haptic('error');
   } else if (isSubscriptionExpired) {

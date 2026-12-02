@@ -11,6 +11,19 @@ import prisma from '../utils/prisma';
 import logger from '../utils/logger';
 import { buildDuplicateMessage } from '../utils/duplicateFormatter';
 import { notifyAdminsOnCashierVerification } from '../services/notification.service';
+import {
+  getOrganizationIdForBranch,
+  reserveVerificationCredit,
+  commitVerificationCredit,
+  releaseVerificationCredit,
+} from '../services/quota.service';
+import { buildQuotaExceededApiMessage } from '../telegram/billingMessages';
+
+function getIdempotencyKey(req: AuthenticatedRequest): string | undefined {
+  const raw = req.headers['x-idempotency-key'];
+  if (typeof raw === 'string' && raw.trim()) return raw.trim().slice(0, 128);
+  return undefined;
+}
 
 async function resolveBranchAndCashier(req: AuthenticatedRequest): Promise<{ cashierId: string; branchId: string } | null> {
   const cashierId = req.cashierId || req.user?.userId;
@@ -44,6 +57,8 @@ export const verifyTextPayload = async (req: AuthenticatedRequest, res: Response
     const result = await processVerification({
       branchId: context.branchId,
       cashierId: context.cashierId,
+      organizationId: req.user?.organizationId,
+      idempotencyKey: getIdempotencyKey(req),
       ...normalized,
       amount: amount || normalized.amount,
       expectedAmount: parsedParams.expectedAmount,
@@ -100,6 +115,8 @@ export const verifyImagePayload = async (req: AuthenticatedRequest, res: Respons
       mimetype: req.file.mimetype,
       branchId: context.branchId,
       cashierId: context.cashierId,
+      organizationId: req.user?.organizationId,
+      idempotencyKey: getIdempotencyKey(req),
       expectedAmount,
       provider,
       onProgress: wantsStream ? (stage) => sendStreamEvent({ stage }) : undefined,
@@ -155,6 +172,8 @@ export const verifyUrlPayload = async (req: AuthenticatedRequest, res: Response)
     const result = await processVerification({
       branchId: context.branchId,
       cashierId: context.cashierId,
+      organizationId: req.user?.organizationId,
+      idempotencyKey: getIdempotencyKey(req),
       ...payloadContext,
       expectedAmount: parsedParams.expectedAmount,
       receiptUrl: parsedParams.receiptUrl,
@@ -180,6 +199,8 @@ export const verifyManualPayload = async (req: AuthenticatedRequest, res: Respon
     const result = await processVerification({
       branchId: context.branchId,
       cashierId: context.cashierId,
+      organizationId: req.user?.organizationId,
+      idempotencyKey: getIdempotencyKey(req),
       provider: parsedParams.provider,
       txnReference: parsedParams.txnReference,
       amount: parsedParams.amount,
@@ -449,16 +470,54 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
       }
     }
 
-    const outcome = await verifyTelebirrReceiptWithPayProof(
-      req.file.buffer,
-      req.file.originalname || 'receipt.jpg',
-      req.file.mimetype || 'image/jpeg',
-      {
-        expectedAmount,
-        registeredAccounts,
-        onProgress: wantsStream ? (stage) => sendStreamEvent({ stage }) : undefined,
+    let reservationId: string | undefined;
+    const resolvedOrgId =
+      req.user?.organizationId ||
+      (context?.branchId ? await getOrganizationIdForBranch(context.branchId).catch(() => null) : null);
+
+    if (resolvedOrgId && req.user?.userId) {
+      const reservation = await reserveVerificationCredit({
+        organizationId: resolvedOrgId,
+        userId: context?.cashierId ?? req.user.userId,
+        idempotencyKey: getIdempotencyKey(req) ?? null,
+      });
+      if (!reservation.allowed) {
+        const quotaPayload = {
+          success: false,
+          verified: false,
+          status: 'QUOTA_EXCEEDED',
+          code: 'QUOTA_EXCEEDED',
+          message: buildQuotaExceededApiMessage(reservation.balance),
+          balance: reservation.balance,
+          resetAt: reservation.balance.monthlyResetAt,
+        };
+        if (wantsStream) {
+          sendStreamEvent({ done: true, httpStatus: 402, result: quotaPayload });
+          res.end();
+        } else {
+          res.status(402).json(quotaPayload);
+        }
+        return;
       }
-    );
+      reservationId = reservation.reservationId;
+    }
+
+    let outcome: Awaited<ReturnType<typeof verifyTelebirrReceiptWithPayProof>>;
+    try {
+      outcome = await verifyTelebirrReceiptWithPayProof(
+        req.file.buffer,
+        req.file.originalname || 'receipt.jpg',
+        req.file.mimetype || 'image/jpeg',
+        {
+          expectedAmount,
+          registeredAccounts,
+          onProgress: wantsStream ? (stage) => sendStreamEvent({ stage }) : undefined,
+        }
+      );
+    } catch (ppErr: any) {
+      await releaseVerificationCredit(reservationId, `PayProof error: ${ppErr?.message || 'unknown'}`);
+      throw ppErr;
+    }
 
     // Check for existing verified record across organization before accepting
     let organizationId: string | undefined = undefined;
@@ -560,6 +619,12 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
           } else {
             res.status(409).json(dupPayload);
           }
+          await commitVerificationCredit(reservationId, {
+            verificationRecordId: dup.id,
+            provider: 'TELEBIRR',
+            txnReference: outcome.reference,
+            verificationResult: 'FLAGGED_DUPLICATE',
+          });
           return;
         }
       } catch (err: any) {
@@ -699,6 +764,22 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
     }
 
     const finalRef = outcome.reference || (outcome as any).txnReference || '';
+    const isPayProofChargeable =
+      outcome.status !== 'FAILED_UPSTREAM' &&
+      (outcome as any).code !== 'SUBSCRIPTION_EXPIRED' &&
+      (outcome as any).code !== 'UNSUPPORTED_BANK' &&
+      !(outcome.status === 'INVALID_RECEIPT' && !finalRef);
+
+    if (isPayProofChargeable) {
+      await commitVerificationCredit(reservationId, {
+        verificationRecordId: savedRecord?.id ?? null,
+        provider: 'TELEBIRR',
+        txnReference: finalRef || null,
+        verificationResult: String(outcome.status),
+      });
+    } else {
+      await releaseVerificationCredit(reservationId, `PayProof non-chargeable (${outcome.status})`);
+    }
     const finalToName = (outcome as any).to_name || (outcome.raw as any)?.to_name || outcome.receiverName || 'SADA';
     const finalReceiver = outcome.receiverName || finalToName;
 

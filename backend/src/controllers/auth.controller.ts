@@ -9,6 +9,7 @@ import { recordFailedAttempt, resetLoginAttempts } from '../middleware/rateLimit
 import { verifyInitData } from './miniapp.controller';
 import logger from '../utils/logger';
 import { clearUserContextCache } from '../telegram/bot';
+import { ensureSubscriptionInTx } from '../services/quota.service';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret';
 const COOKIE_OPTIONS = {
@@ -193,6 +194,14 @@ export const register = async (req: Request, res: Response): Promise<void> => {
           branchId: defaultBranch.id,
         },
       });
+
+      if ((tx as any).subscription) {
+        await ensureSubscriptionInTx(tx, createdOrg.id, {
+          ownerUserId: newUser.id,
+          telegramUserId,
+          normalizedPhone,
+        });
+      }
     });
 
     if (!newUser) {

@@ -9,6 +9,7 @@ import {
   getVerificationHistory,
 } from '../controllers/verification.controller';
 import { requireAuth, requireAdmin } from '../middleware/auth.middleware';
+import { verifyRateLimit } from '../middleware/rateLimit.middleware';
 import { upload } from '../middleware/multer.middleware';
 import { generateDailyExcelReport } from '../services/report.service';
 import { AuthenticatedRequest } from '../types';
@@ -124,15 +125,15 @@ const uploadReceiptOrFile = (req: any, res: any, next: any) => {
 
 // ── PayProof Telebirr-Only Verification Endpoints ────────────────────────────
 // Accepts receipt image ("images[]", "receipt", "file"), forwards to PayProof, polls & validates
-router.post('/verify-receipt', optionalAuth, uploadReceiptOrFile, verifyReceiptPayProof);
-router.post('/verify/telebirr', optionalAuth, uploadReceiptOrFile, verifyReceiptPayProof);
+router.post('/verify-receipt', verifyRateLimit, optionalAuth, uploadReceiptOrFile, verifyReceiptPayProof);
+router.post('/verify/telebirr', verifyRateLimit, optionalAuth, uploadReceiptOrFile, verifyReceiptPayProof);
 
 // ── Verification Endpoints (Accessible by both Cashier and Admin) ─────────────
 router.get('/verify/history', requireAuth, getVerificationHistory);
-router.post('/verify/text',   requireAuth, verifyTextPayload);
-router.post('/verify/image',  requireAuth, uploadReceiptOrFile, verifyImagePayload);
-router.post('/verify/url',    requireAuth, verifyUrlPayload);
-router.post('/verify/manual', requireAuth, verifyManualPayload);
+router.post('/verify/text',   requireAuth, verifyRateLimit, verifyTextPayload);
+router.post('/verify/image',  requireAuth, verifyRateLimit, uploadReceiptOrFile, verifyImagePayload);
+router.post('/verify/url',    requireAuth, verifyRateLimit, verifyUrlPayload);
+router.post('/verify/manual', requireAuth, verifyRateLimit, verifyManualPayload);
 
 // ── Receiving Accounts Endpoints (Admin Only) ─────────────────────────────────
 router.get('/settings/accounts',              requireAuth, requireAdmin, getOrganizationAccounts);

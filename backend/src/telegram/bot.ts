@@ -36,6 +36,30 @@ import { parseRawText } from '../services/receiptParser.service';
 import { accountsCache } from '../utils/verifyCache';
 import prisma from '../utils/prisma';
 import logger from '../utils/logger';
+import { getOrganizationBalance } from '../services/quota.service';
+import {
+  submitPaymentAndApply,
+  adminLookupOrganization,
+  adminGrantFreeVerifications,
+  adminChangePlan,
+  adminAdjustBalance,
+  adminGetUsageStats,
+} from '../services/billing.service';
+import { getPlanDefinition, getTopupPackDefinition, BillingCycleMonths } from '../config/plans';
+import {
+  formatPlanStatusTelegram,
+  formatBuyCatalogTelegram,
+  Lang,
+} from './billingMessages';
+
+function isBotPlatformAdmin(fromId?: number): boolean {
+  if (!fromId) return false;
+  const allow = (process.env.ADMIN_TELEGRAM_IDS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return allow.includes(String(fromId));
+}
 
 // ── Configuration ────────────────────────────────────────────────────────────
 
@@ -267,7 +291,9 @@ async function verifyText(
   text: string,
   branchId: string,
   cashierId: string,
-  expectedAmount?: number
+  expectedAmount?: number,
+  organizationId?: string,
+  telegramUserId?: bigint
 ): Promise<{ status: number; result: any }> {
   const normalized = dissectPayload(text);
   const { amount: rawAmount } = parseRawText(text);
@@ -275,6 +301,8 @@ async function verifyText(
   return processVerification({
     branchId,
     cashierId,
+    organizationId,
+    telegramUserId,
     provider:         normalized.provider as any,
     txnReference:     normalized.txnReference ?? '',
     amount:           rawAmount ?? normalized.amount ?? undefined,
@@ -342,6 +370,11 @@ export function createBot(): Bot {
       `/help — Show this help message\n` +
       `/status — Show system and session status\n` +
       `/manual — Manual verification entry\n\n` +
+      `*Plans & Usage*\n` +
+      `/plan — Check verifications left & reset date\n` +
+      `/buy — View plans & top\\-up packs\n` +
+      `/pay — Submit CBE or Telebirr payment reference\n` +
+      `/lang — Switch language \\(en / am / both\\)\n\n` +
       (userCtx?.isAdmin
         ? `*Admin Management*\n` +
           `/accounts — List registered receiving accounts\n` +
@@ -541,6 +574,8 @@ export function createBot(): Bot {
       const outcome = await processVerification({
         branchId:      userCtx.branchId,
         cashierId:     userCtx.userId,
+        organizationId: userCtx.organizationId,
+        telegramUserId: userCtx.telegramId,
         provider:      providerArg as any,
         txnReference:  txnRef,
         amount:        amount,
@@ -625,6 +660,7 @@ export function createBot(): Bot {
         branchId:  userCtx.branchId,
         cashierId: userCtx.userId,
         organizationId: userCtx.organizationId,
+        telegramUserId: userCtx.telegramId,
       });
       logger.info(`[telegram] photo result: ${formatStatusLine(outcome.result)}`);
       replyText = formatVerificationResult({ httpStatus: outcome.status, result: outcome.result });
@@ -689,6 +725,7 @@ export function createBot(): Bot {
         branchId:  userCtx.branchId,
         cashierId: userCtx.userId,
         organizationId: userCtx.organizationId,
+        telegramUserId: userCtx.telegramId,
       });
       logger.info(`[telegram] document result: ${formatStatusLine(outcome.result)}`);
       replyText = formatVerificationResult({ httpStatus: outcome.status, result: outcome.result });
@@ -847,7 +884,14 @@ export function createBot(): Bot {
 
     let replyText: string;
     try {
-      const outcome = await verifyText(text, userCtx.branchId, userCtx.userId);
+      const outcome = await verifyText(
+        text,
+        userCtx.branchId,
+        userCtx.userId,
+        undefined,
+        userCtx.organizationId,
+        userCtx.telegramId
+      );
       logger.info(`[telegram] text result: ${formatStatusLine(outcome.result)}`);
       replyText = formatVerificationResult({ httpStatus: outcome.status, result: outcome.result });
     } catch (err: any) {
@@ -860,6 +904,258 @@ export function createBot(): Bot {
     } catch (sendErr: any) {
       logger.error(`[telegram] text reply failed: ${sendErr.message}`);
     }
+  });
+
+  // ── Plans, Balance & Top-Up Commands ──────────────────────────────────────
+  bot.command(['plan', 'balance', 'usage'], async (ctx) => {
+    const userCtx = await resolveUserContext(ctx.from?.id);
+    if (!userCtx) {
+      await sendRegisterPrompt(ctx, bot);
+      return;
+    }
+    try {
+      const [balance, userRow] = await Promise.all([
+        getOrganizationBalance(userCtx.organizationId),
+        prisma.user.findUnique({ where: { id: userCtx.userId }, select: { preferredLanguage: true } }),
+      ]);
+      const lang = (userRow?.preferredLanguage as Lang) || 'both';
+      await ctx.reply(formatPlanStatusTelegram(balance, lang), { parse_mode: 'MarkdownV2' });
+    } catch (err: any) {
+      logger.error(`[telegram] /plan error: ${err.message}`);
+      await ctx.reply('🆘 Failed to fetch plan balance\\. Please try again\\.', { parse_mode: 'MarkdownV2' });
+    }
+  });
+
+  bot.command(['buy', 'topup', 'plans'], async (ctx) => {
+    const userCtx = await resolveUserContext(ctx.from?.id);
+    if (!userCtx) {
+      await sendRegisterPrompt(ctx, bot);
+      return;
+    }
+    try {
+      const userRow = await prisma.user.findUnique({
+        where: { id: userCtx.userId },
+        select: { preferredLanguage: true },
+      });
+      const lang = (userRow?.preferredLanguage as Lang) || 'both';
+      await ctx.reply(formatBuyCatalogTelegram(lang), { parse_mode: 'MarkdownV2' });
+    } catch (err: any) {
+      logger.error(`[telegram] /buy error: ${err.message}`);
+      await ctx.reply('🆘 Could not load plans right now\\.', { parse_mode: 'MarkdownV2' });
+    }
+  });
+
+  bot.command('lang', async (ctx) => {
+    const userCtx = await resolveUserContext(ctx.from?.id);
+    if (!userCtx) {
+      await sendRegisterPrompt(ctx, bot);
+      return;
+    }
+    const arg = (ctx.match?.trim().toLowerCase() || '');
+    if (!['en', 'am', 'both'].includes(arg)) {
+      await ctx.reply('Usage: `/lang en` \\| `/lang am` \\| `/lang both`', { parse_mode: 'MarkdownV2' });
+      return;
+    }
+    await prisma.user.update({
+      where: { id: userCtx.userId },
+      data: { preferredLanguage: arg },
+    });
+    const label = arg === 'am' ? 'አማርኛ \\(AM\\)' : arg === 'en' ? 'English \\(EN\\)' : 'EN \\+ AM';
+    await ctx.reply(`✅ Language updated to ${label}`, { parse_mode: 'MarkdownV2' });
+  });
+
+  // /pay <CBE|TELEBIRR> <TXN_REF> <PLAN_OR_PACK_CODE> [1|3|12]
+  bot.command('pay', async (ctx) => {
+    const userCtx = await resolveUserContext(ctx.from?.id);
+    if (!userCtx) {
+      await sendRegisterPrompt(ctx, bot);
+      return;
+    }
+    if (!userCtx.isAdmin) {
+      await ctx.reply('🔒 Only business admins can purchase plans or top\\-up packs\\.', { parse_mode: 'MarkdownV2' });
+      return;
+    }
+
+    const args = ctx.match?.trim().split(/\s+/) ?? [];
+    if (args.length < 3) {
+      await ctx.reply(
+        `❌ Usage: \`/pay CBE FT26300XXXXX PACK_250\`\n` +
+        `Or for a plan: \`/pay TELEBIRR TXN12345 BASIC 3\``,
+        { parse_mode: 'MarkdownV2' }
+      );
+      return;
+    }
+
+    const provider = args[0].toUpperCase() as 'CBE' | 'TELEBIRR';
+    const txnReference = args[1].toUpperCase();
+    const targetCode = args[2].toUpperCase();
+    const cycleArg = args[3] ? parseInt(args[3], 10) : 1;
+
+    const isPack = Boolean(getTopupPackDefinition(targetCode));
+    const isPlan = Boolean(getPlanDefinition(targetCode));
+    if (!isPack && !isPlan) {
+      await ctx.reply('❌ Unknown plan or pack code\\. Use /buy to view valid codes\\.', { parse_mode: 'MarkdownV2' });
+      return;
+    }
+
+    await ctx.reply('⏳ Verifying your payment reference\\.\\.\\.', { parse_mode: 'MarkdownV2' });
+    const res = await submitPaymentAndApply({
+      organizationId: userCtx.organizationId,
+      userId: userCtx.userId,
+      kind: isPack ? 'TOPUP_PACK' : 'SUBSCRIPTION',
+      targetCode,
+      billingCycleMonths: ([1, 3, 12].includes(cycleArg) ? cycleArg : 1) as BillingCycleMonths,
+      provider,
+      txnReference,
+    });
+
+    if (!res.ok) {
+      await ctx.reply(`❌ ${escMd(res.error || 'Payment verification failed.')}`, { parse_mode: 'MarkdownV2' });
+      return;
+    }
+
+    await ctx.reply(
+      `✅ *Payment Confirmed\\!*\n\n${formatPlanStatusTelegram(res.balance!, 'both')}`,
+      { parse_mode: 'MarkdownV2' }
+    );
+  });
+
+  // ── Platform Admin Bot Commands ──────────────────────────────────────────
+  bot.command('admin_user', async (ctx) => {
+    if (!isBotPlatformAdmin(ctx.from?.id)) {
+      await ctx.reply('🔒 Unauthorized\\.', { parse_mode: 'MarkdownV2' });
+      return;
+    }
+    const q = ctx.match?.trim() || '';
+    if (!q) {
+      await ctx.reply('Usage: `/admin_user <phone|orgId|telegramId>`', { parse_mode: 'MarkdownV2' });
+      return;
+    }
+    const found = await adminLookupOrganization(q);
+    if (!found) {
+      await ctx.reply('❌ User or organization not found\\.', { parse_mode: 'MarkdownV2' });
+      return;
+    }
+    const b = found.balance;
+    const owner = found.organization.users[0];
+    await ctx.reply(
+      `👤 *${escMd(found.organization.name)}*\n` +
+      `• Org ID: \`${escMd(found.organization.id)}\`\n` +
+      `• Owner: ${escMd(owner?.fullName || 'N/A')} \\(${escMd(found.organization.phone)}\\)\n` +
+      `• Abuse Flag: ${owner?.isFlaggedAbuse ? '🚩 YES' : 'No'}\n` +
+      `• Plan: *${escMd(b.planCode)}* \\(${b.totalRemaining} verifications left\\)`,
+      { parse_mode: 'MarkdownV2' }
+    );
+  });
+
+  bot.command('admin_grant', async (ctx) => {
+    if (!isBotPlatformAdmin(ctx.from?.id)) {
+      await ctx.reply('🔒 Unauthorized\\.', { parse_mode: 'MarkdownV2' });
+      return;
+    }
+    const args = ctx.match?.trim().split(/\s+/) ?? [];
+    if (args.length < 2) {
+      await ctx.reply('Usage: `/admin_grant <phone|orgId> <credits> [reason]`', { parse_mode: 'MarkdownV2' });
+      return;
+    }
+    const found = await adminLookupOrganization(args[0]);
+    if (!found) {
+      await ctx.reply('❌ Organization not found\\.', { parse_mode: 'MarkdownV2' });
+      return;
+    }
+    const credits = parseInt(args[1], 10);
+    const reason = args.slice(2).join(' ') || 'Bot admin grant';
+    try {
+      const bal = await adminGrantFreeVerifications({
+        actorTelegramId: BigInt(ctx.from!.id),
+        organizationId: found.organization.id,
+        credits,
+        reason,
+      });
+      await ctx.reply(`✅ Granted *${credits}* verifications\\. Total left: *${bal.totalRemaining}*`, { parse_mode: 'MarkdownV2' });
+    } catch (err: any) {
+      await ctx.reply(`❌ ${escMd(err.message)}`, { parse_mode: 'MarkdownV2' });
+    }
+  });
+
+  bot.command('admin_plan', async (ctx) => {
+    if (!isBotPlatformAdmin(ctx.from?.id)) {
+      await ctx.reply('🔒 Unauthorized\\.', { parse_mode: 'MarkdownV2' });
+      return;
+    }
+    const args = ctx.match?.trim().split(/\s+/) ?? [];
+    if (args.length < 2) {
+      await ctx.reply('Usage: `/admin_plan <phone|orgId> <FREE|LITE|BASIC|BUSINESS> [1|3|12]`', { parse_mode: 'MarkdownV2' });
+      return;
+    }
+    const found = await adminLookupOrganization(args[0]);
+    if (!found) {
+      await ctx.reply('❌ Organization not found\\.', { parse_mode: 'MarkdownV2' });
+      return;
+    }
+    const cycle = args[2] ? parseInt(args[2], 10) : 1;
+    try {
+      const bal = await adminChangePlan({
+        actorTelegramId: BigInt(ctx.from!.id),
+        organizationId: found.organization.id,
+        planCode: args[1].toUpperCase(),
+        billingCycleMonths: ([1, 3, 12].includes(cycle) ? cycle : 1) as BillingCycleMonths,
+      });
+      await ctx.reply(`✅ Plan changed to *${escMd(bal.planCode)}*\\. Total left: *${bal.totalRemaining}*`, { parse_mode: 'MarkdownV2' });
+    } catch (err: any) {
+      await ctx.reply(`❌ ${escMd(err.message)}`, { parse_mode: 'MarkdownV2' });
+    }
+  });
+
+  bot.command('admin_adjust', async (ctx) => {
+    if (!isBotPlatformAdmin(ctx.from?.id)) {
+      await ctx.reply('🔒 Unauthorized\\.', { parse_mode: 'MarkdownV2' });
+      return;
+    }
+    const args = ctx.match?.trim().split(/\s+/) ?? [];
+    if (args.length < 2) {
+      await ctx.reply('Usage: `/admin_adjust <phone|orgId> <delta> [reason]`', { parse_mode: 'MarkdownV2' });
+      return;
+    }
+    const found = await adminLookupOrganization(args[0]);
+    if (!found) {
+      await ctx.reply('❌ Organization not found\\.', { parse_mode: 'MarkdownV2' });
+      return;
+    }
+    const delta = parseInt(args[1], 10);
+    const reason = args.slice(2).join(' ') || 'Bot admin adjustment';
+    try {
+      const bal = await adminAdjustBalance({
+        actorTelegramId: BigInt(ctx.from!.id),
+        organizationId: found.organization.id,
+        delta,
+        reason,
+      });
+      await ctx.reply(`✅ Adjusted balance by *${delta}*\\. Total left: *${bal.totalRemaining}*`, { parse_mode: 'MarkdownV2' });
+    } catch (err: any) {
+      await ctx.reply(`❌ ${escMd(err.message)}`, { parse_mode: 'MarkdownV2' });
+    }
+  });
+
+  bot.command('admin_stats', async (ctx) => {
+    if (!isBotPlatformAdmin(ctx.from?.id)) {
+      await ctx.reply('🔒 Unauthorized\\.', { parse_mode: 'MarkdownV2' });
+      return;
+    }
+    const stats = await adminGetUsageStats();
+    const today = new Date().toISOString().slice(0, 10);
+    const todayCount = stats.verificationsPerDay.find((d) => d.date === today)?.count ?? 0;
+    await ctx.reply(
+      `📈 *Platform Usage Stats*\n\n` +
+      `• Organizations: *${stats.totalOrganizations}* \\(Active 30d: *${stats.activeOrganizations30d}*\\)\n` +
+      `• Users: *${stats.totalUsers}*\n` +
+      `• Paid Subscriptions: *${stats.activePaidSubscriptions}*\n` +
+      `• Conversion Rate: *${escMd(String(stats.conversionRatePct))}%*\n` +
+      `• Verifications Today: *${todayCount}*\n` +
+      `• Total Revenue: *${escMd(stats.totalRevenueEtb.toLocaleString('en-US'))} ETB*\n` +
+      `• Flagged Abuse Users: *${stats.flaggedAbuseUsers.length}*`,
+      { parse_mode: 'MarkdownV2' }
+    );
   });
 
   // ── Error handler ──────────────────────────────────────────────────────────

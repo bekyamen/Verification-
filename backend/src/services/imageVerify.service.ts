@@ -26,6 +26,13 @@ import { Prisma } from '@prisma/client';
 import sharp from 'sharp';
 import logger from '../utils/logger';
 import { buildDuplicateMessage } from '../utils/duplicateFormatter';
+import {
+  getOrganizationIdForBranch,
+  reserveVerificationCredit,
+  commitVerificationCredit,
+  releaseVerificationCredit,
+} from './quota.service';
+import { buildQuotaExceededApiMessage } from '../telegram/billingMessages';
 
 export interface ImageVerificationOptions {
   buffer: Buffer;
@@ -33,6 +40,9 @@ export interface ImageVerificationOptions {
   branchId: string;
   cashierId: string;
   organizationId?: string;
+  telegramUserId?: bigint | null;
+  idempotencyKey?: string;
+  skipQuota?: boolean;
   expectedAmount?: number;
   provider?: string;
   onProgress?: (stage: 'reading' | 'checking_bank') => void;
@@ -515,7 +525,96 @@ export async function quickDetectProvider(
   return 'UNKNOWN';
 }
 
+function shouldChargeImageOutcome(outcome: VerificationOutcome): boolean {
+  if (!outcome || outcome.status >= 500 || outcome.status === 502 || outcome.status === 402) {
+    return false;
+  }
+  const r = outcome.result;
+  if (!r) return false;
+
+  if (
+    r.status === 'FAILED_UPSTREAM' ||
+    r.status === 'NEEDS_INPUT' ||
+    r.status === 'NEEDS_SUFFIX' ||
+    r.status === 'QUOTA_EXCEEDED' ||
+    r.code === 'UNSUPPORTED_BANK' ||
+    r.code === 'SUBSCRIPTION_EXPIRED'
+  ) {
+    return false;
+  }
+
+  // Unreadable image / missing reference (OCR/QR failed before bank check)
+  if (r.status === 'INVALID_RECEIPT' && !r.txnReference && !r.reference) {
+    return false;
+  }
+
+  // Pre-bank ACCOUNT_NOT_REGISTERED (0 registered accounts on org, no bank API call made)
+  if (
+    (r.status === 'ACCOUNT_NOT_REGISTERED' || r.code === 'ACCOUNT_NOT_REGISTERED') &&
+    !r.receiverAccount &&
+    !r.receiverName &&
+    !r.amount &&
+    !r.settledAmount
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
 export async function runImageVerification(
+  opts: ImageVerificationOptions
+): Promise<VerificationOutcome> {
+  let reservationId: string | undefined;
+
+  if (!opts.skipQuota && opts.branchId) {
+    const orgId = opts.organizationId || (await getOrganizationIdForBranch(opts.branchId));
+    if (orgId) {
+      const reservation = await reserveVerificationCredit({
+        organizationId: orgId,
+        userId: opts.cashierId,
+        telegramUserId: opts.telegramUserId ?? null,
+        idempotencyKey: opts.idempotencyKey ?? null,
+      });
+      if (!reservation.allowed) {
+        return {
+          status: 402,
+          result: {
+            status: 'QUOTA_EXCEEDED',
+            code: 'QUOTA_EXCEEDED',
+            message: buildQuotaExceededApiMessage(reservation.balance),
+            balance: reservation.balance,
+            resetAt: reservation.balance.monthlyResetAt,
+          },
+        };
+      }
+      reservationId = reservation.reservationId;
+    }
+  }
+
+  try {
+    const outcome = await runImageVerificationInner(opts);
+    if (shouldChargeImageOutcome(outcome)) {
+      await commitVerificationCredit(reservationId, {
+        verificationRecordId: outcome.result?.recordId ?? outcome.result?.id ?? null,
+        provider: outcome.result?.provider ?? opts.provider ?? null,
+        txnReference: outcome.result?.txnReference ?? outcome.result?.reference ?? null,
+        verificationResult: String(outcome.result?.status || outcome.status),
+      });
+    } else {
+      await releaseVerificationCredit(
+        reservationId,
+        `Non-chargeable outcome (${outcome.result?.status || outcome.status})`
+      );
+    }
+    return outcome;
+  } catch (err: any) {
+    await releaseVerificationCredit(reservationId, `Image verification error: ${err?.message || 'unknown'}`);
+    throw err;
+  }
+}
+
+async function runImageVerificationInner(
   opts: ImageVerificationOptions
 ): Promise<VerificationOutcome> {
   const { buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, provider: explicitProvider, onProgress } = opts;
@@ -565,6 +664,7 @@ export async function runImageVerification(
         printedDate: qrNormalized.printedDate,
         rawText: qrValue || '',
         receiptImageUrl: 'UPLOADED_FILE_PROOF',
+        skipQuota: true,
       });
       return { status: outcome.status, result: outcome.result };
     }
@@ -604,6 +704,7 @@ export async function runImageVerification(
       printedDate: normalized.printedDate,
       rawText: combinedRawText,
       receiptImageUrl: 'UPLOADED_FILE_PROOF',
+      skipQuota: true,
     });
 
     return { status: outcome.status, result: outcome.result };
@@ -672,6 +773,7 @@ export async function runImageVerification(
         txnReference: ref,
         expectedAmount,
         rawText: 'DIRECT_LOOKUP', // no receiptImageUrl on purpose
+        skipQuota: true,
       }),
       new Promise<null>((r) => setTimeout(() => r(null), 3500)),
     ])
@@ -731,6 +833,7 @@ export async function runImageVerification(
       printedDate: qrNormalized!.printedDate,
       rawText: qrValue || '',
       receiptImageUrl: 'UPLOADED_FILE_PROOF',
+      skipQuota: true,
     });
 
     if (outcome.status === 200 || outcome.status === 400 || (outcome.status === 422 && outcome.result?.status !== 'FAILED_UPSTREAM')) {
@@ -862,6 +965,7 @@ export async function runImageVerification(
     printedDate: normalized.printedDate,
     rawText: combinedRawText,
     receiptImageUrl: 'UPLOADED_FILE_PROOF',
+    skipQuota: true,
   });
 
   // If Telebirr direct verification was unreachable and PayProof is available, failover to PayProof

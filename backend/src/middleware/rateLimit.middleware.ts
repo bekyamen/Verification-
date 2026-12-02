@@ -90,3 +90,48 @@ export const loginRateLimit = async (req: Request, res: Response, next: NextFunc
 
   next();
 };
+
+/**
+ * Generic in-memory sliding-window rate limiter for verification & billing endpoints.
+ */
+export function createRateLimiter(opts: { windowMs: number; max: number; keyPrefix: string }) {
+  const hits = new Map<string, { count: number; resetAt: number }>();
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const now = Date.now();
+    const userId = (req as any).user?.userId;
+    const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+    const key = `${opts.keyPrefix}:${userId || ip}`;
+
+    const entry = hits.get(key);
+    if (!entry || now >= entry.resetAt) {
+      hits.set(key, { count: 1, resetAt: now + opts.windowMs });
+      next();
+      return;
+    }
+
+    entry.count += 1;
+    if (entry.count > opts.max) {
+      const retrySecs = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retrySecs));
+      res.status(429).json({
+        error: `Too many requests. Please wait ${retrySecs} second(s) and try again.`,
+      });
+      return;
+    }
+
+    next();
+  };
+}
+
+export const billingRateLimit = createRateLimiter({
+  windowMs: 60_000,
+  max: 20,
+  keyPrefix: 'billing',
+});
+
+export const verifyRateLimit = createRateLimiter({
+  windowMs: 60_000,
+  max: 60,
+  keyPrefix: 'verify',
+});

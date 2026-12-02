@@ -10,9 +10,11 @@ import apiRoutes from './routes/api.routes';
 import authRoutes from './routes/auth.routes';
 import miniappRoutes from './routes/miniapp.routes';
 import cashiersRoutes from './routes/cashiers.routes';
+import { billingRouter, adminBillingRouter } from './routes/billing.routes';
 import { warmOcrWorkers, warmOcr } from './services/receiptParser.service';
 import { warmPdf } from './services/verifyCBE';
 import { startBot, stopBot, getTelegramWebhookMiddleware, TELEGRAM_WEBHOOK_PATH } from './telegram/bot';
+import { startQuotaScheduler, stopQuotaScheduler } from './services/quota.service';
 
 
 const app = express();
@@ -32,6 +34,8 @@ app.use('/api', apiRoutes);
 app.use('/api/auth', authRoutes);
 app.use('/api/miniapp', miniappRoutes);
 app.use('/api/cashiers', cashiersRoutes);
+app.use('/api/billing', billingRouter);
+app.use('/api/admin/billing', adminBillingRouter);
 
 // Serve Mini App static files
 // In production (compiled): __dirname is dist/  so miniapp is at dist/miniapp
@@ -62,6 +66,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
   forceExitTimer.unref();
 
   await stopBot();
+  stopQuotaScheduler();
   if (server) {
     server.close(() => process.exit(0));
     server.closeIdleConnections?.();
@@ -99,6 +104,7 @@ server = app.listen(port, () => {
   warmPdf();
   // Start Telegram bot (long-polling) alongside Express
   startBot();
+  startQuotaScheduler();
 
   // ── Keep-alive ping (prevents Render free-tier spin-down) ────────────────
   // Render spins down free services after ~15 min of inactivity.

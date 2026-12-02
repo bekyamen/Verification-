@@ -5,6 +5,13 @@ import { accountsCache } from '../utils/verifyCache';
 import { buildDuplicateMessage } from '../utils/duplicateFormatter';
 import { notifyAdminsOnCashierVerification } from './notification.service';
 import { receiptAccountMatchesRegistered } from './cbeVerifier';
+import {
+  getOrganizationIdForBranch,
+  reserveVerificationCredit,
+  commitVerificationCredit,
+  releaseVerificationCredit,
+} from './quota.service';
+import { buildQuotaExceededApiMessage } from '../telegram/billingMessages';
 
 export const processVerification = async (options: VerificationRequest): Promise<{
   status: number;
@@ -30,6 +37,8 @@ export const processVerification = async (options: VerificationRequest): Promise
     };
   }
 
+  let reservationId: string | undefined;
+
   try {
     // Unsupported provider — return a clean 422 instead of throwing
     const verifier = verifierRegistry[provider];
@@ -38,6 +47,7 @@ export const processVerification = async (options: VerificationRequest): Promise
         status: 422,
         result: {
           status: 'INVALID_RECEIPT',
+          code: 'UNSUPPORTED_BANK',
           message: `Provider ${provider} is not supported for verification.`,
           provider,
           txnReference,
@@ -202,23 +212,57 @@ export const processVerification = async (options: VerificationRequest): Promise
           provider,
           txnReference
         },
-        timings: { dbMs: dbLookupMs, bankMs: 0 }
+        timings: { dbMs: 0, bankMs: 0 }
       };
+    }
+
+    // Reserve 1 verification credit atomically BEFORE calling upstream bank API
+    if (!options.skipQuota && branchId) {
+      const orgId = options.organizationId || (await getOrganizationIdForBranch(branchId));
+      if (orgId) {
+        const reservation = await reserveVerificationCredit({
+          organizationId: orgId,
+          userId: cashierId,
+          telegramUserId: options.telegramUserId ?? null,
+          idempotencyKey: options.idempotencyKey ?? null,
+        });
+        if (!reservation.allowed) {
+          return {
+            status: 402,
+            result: {
+              status: 'QUOTA_EXCEEDED',
+              code: 'QUOTA_EXCEEDED',
+              message: buildQuotaExceededApiMessage(reservation.balance),
+              balance: reservation.balance,
+              resetAt: reservation.balance.monthlyResetAt,
+            },
+            timings: { dbMs: dbLookupMs, bankMs: 0 },
+          };
+        }
+        reservationId = reservation.reservationId;
+      }
     }
 
     const expectedReceiverAccount = registeredAccounts[0]?.accountNumber;
 
     const tBank0 = Date.now();
-    const providerResult = await verifier.verify({
-      ...options,
-      receivingAccount: expectedReceiverAccount,
-      senderAccount: undefined,
-      expectedReceiverAccount,
-      registeredAccounts,
-    });
+    let providerResult: Awaited<ReturnType<typeof verifier.verify>>;
+    try {
+      providerResult = await verifier.verify({
+        ...options,
+        receivingAccount: expectedReceiverAccount,
+        senderAccount: undefined,
+        expectedReceiverAccount,
+        registeredAccounts,
+      });
+    } catch (verifyErr: any) {
+      await releaseVerificationCredit(reservationId, `Upstream error: ${verifyErr?.message || 'unknown'}`);
+      throw verifyErr;
+    }
     const bankMs = Date.now() - tBank0;
     
     if (providerResult.status === 'NEEDS_INPUT') {
+      await releaseVerificationCredit(reservationId, 'NEEDS_INPUT');
       return { 
         status: 422, 
         result: { 
@@ -244,7 +288,9 @@ export const processVerification = async (options: VerificationRequest): Promise
 
     // Validate strict safety checks BEFORE creating the record
     if (finalStatus === 'VERIFIED') {
-      try {
+      let reservationId: string | undefined;
+
+  try {
         if (provider === 'CBE' && options.printedDate) {
           const ftMatch = canonicalRef.match(/^FT(\d{2})(\d{3})/i);
           let refDate: Date | null = null;
@@ -275,6 +321,7 @@ export const processVerification = async (options: VerificationRequest): Promise
     }
 
     if (finalStatus === 'NEEDS_SUFFIX') {
+      await releaseVerificationCredit(reservationId, 'NEEDS_SUFFIX');
       return {
         status: 400,
         result: {
@@ -285,8 +332,9 @@ export const processVerification = async (options: VerificationRequest): Promise
       };
     }
 
-    // FAILED_UPSTREAM: never persist — return immediately
+    // FAILED_UPSTREAM: never persist — return immediately and release credit
     if (finalStatus === 'FAILED_UPSTREAM') {
+      await releaseVerificationCredit(reservationId, 'FAILED_UPSTREAM');
       return {
         status: 502,
         result: {
@@ -412,6 +460,14 @@ export const processVerification = async (options: VerificationRequest): Promise
 
     const totalDbMs = dbLookupMs + (Date.now() - tTx0);
 
+    // Commit the reserved credit now that verification completed with a valid result
+    await commitVerificationCredit(reservationId, {
+      verificationRecordId: (result as any).id ?? null,
+      provider,
+      txnReference: canonicalRef,
+      verificationResult: String((result as any).status || finalStatus),
+    });
+
     if ((result as any).status === 'AMOUNT_MISMATCH') {
       return { status: 400, result, timings: { dbMs: totalDbMs, bankMs } };
     }
@@ -439,15 +495,24 @@ export const processVerification = async (options: VerificationRequest): Promise
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
       const lookupRef = (error as any)._canonicalRef ?? txnReference;
-      try {
+      let reservationId: string | undefined;
+
+  try {
         const existing = await prisma.verificationRecord.findUnique({
           where: { branchId_provider_txnReference: { branchId, provider, txnReference: lookupRef } }
         });
         if (existing) {
+          await commitVerificationCredit(reservationId, {
+            verificationRecordId: existing.id,
+            provider,
+            txnReference: lookupRef,
+            verificationResult: existing.status,
+          });
           return { status: 200, result: existing, timings: { dbMs: 0, bankMs: 0 } };
         }
       } catch (_) { /* fall through to 500 */ }
     }
+    await releaseVerificationCredit(reservationId, `Verification error: ${(error as any)?.message || 'unknown'}`);
     console.error("Verification Error:", error);
     return {
       status: 500,

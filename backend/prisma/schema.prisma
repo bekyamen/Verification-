@@ -17,6 +17,10 @@ model Organization {
   bankSettlementAccounts BankSettlementAccount[]
   branches               Branch[]
   users                  User[]
+  subscription           Subscription?
+  creditPacks            CreditPack[]
+  usageLedger            UsageLedger[]
+  billingPayments        BillingPayment[]
 }
 
 model Branch {
@@ -31,26 +35,29 @@ model Branch {
 }
 
 model User {
-  id              String                  @id @default(uuid())
-  organizationId  String
-  branchId        String?
-  fullName        String
-  phone           String                  @unique
-  passwordHash    String?
-  pinCode         String?
-  role            Role                    @default(CASHIER)
-  accountType     String                  @default("personal") @map("account_type")
-  businessName    String?                 @map("business_name")
-  branchCount     Int?                    @map("branch_count")
-  telegramId      BigInt?                 @unique
-  telegramUserId  BigInt?                 @unique @map("telegram_user_id")
-  loginAttempts   Int                     @default(0)
-  lockedUntil     DateTime?
-  createdAt       DateTime                @default(now())
-  createdAccounts BankSettlementAccount[] @relation("CreatedAccounts")
-  updatedAccounts BankSettlementAccount[] @relation("UpdatedAccounts")
-  branch          Branch?                 @relation(fields: [branchId], references: [id])
-  organization    Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  id                String                  @id @default(uuid())
+  organizationId    String
+  branchId          String?
+  fullName          String
+  phone             String                  @unique
+  passwordHash      String?
+  pinCode           String?
+  role              Role                    @default(CASHIER)
+  accountType       String                  @default("personal") @map("account_type")
+  businessName      String?                 @map("business_name")
+  branchCount       Int?                    @map("branch_count")
+  telegramId        BigInt?                 @unique
+  telegramUserId    BigInt?                 @unique @map("telegram_user_id")
+  loginAttempts     Int                     @default(0)
+  lockedUntil       DateTime?
+  isFlaggedAbuse    Boolean                 @default(false) @map("is_flagged_abuse")
+  abuseReason       String?                 @map("abuse_reason")
+  preferredLanguage String                  @default("en") @map("preferred_language")
+  createdAt         DateTime                @default(now())
+  createdAccounts   BankSettlementAccount[] @relation("CreatedAccounts")
+  updatedAccounts   BankSettlementAccount[] @relation("UpdatedAccounts")
+  branch            Branch?                 @relation(fields: [branchId], references: [id])
+  organization      Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 }
 
 model BankSettlementAccount {
@@ -157,4 +164,140 @@ enum VerificationStatus {
   INVALID
   INVALID_RECEIPT
   FAILED_UPSTREAM
+}
+
+model Plan {
+  id              String   @id @default(uuid())
+  code            String   @unique
+  name            String
+  nameAm          String   @map("name_am")
+  monthlyLimit    Int      @map("monthly_limit")
+  price1mEtb      Int      @map("price_1m_etb")
+  price3mEtb      Int?     @map("price_3m_etb")
+  price12mEtb     Int?     @map("price_12m_etb")
+  rolloverEnabled Boolean  @default(false) @map("rollover_enabled")
+  isActive        Boolean  @default(true) @map("is_active")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  @@map("plans")
+}
+
+model Subscription {
+  id                        String       @id @default(uuid())
+  organizationId            String       @unique @map("organization_id")
+  ownerUserId               String?      @map("owner_user_id")
+  telegramUserId            BigInt?      @map("telegram_user_id")
+  planCode                  String       @default("FREE") @map("plan_code")
+  billingCycleMonths        Int          @default(1) @map("billing_cycle_months")
+  status                    String       @default("ACTIVE")
+  monthlyAllowance          Int          @default(15) @map("monthly_allowance")
+  usedInPeriod              Int          @default(0) @map("used_in_period")
+  carriedOver               Int          @default(0) @map("carried_over")
+  periodStart               DateTime     @map("period_start")
+  periodEnd                 DateTime     @map("period_end")
+  monthlyResetAt            DateTime     @map("monthly_reset_at")
+  pendingPlanCode           String?      @map("pending_plan_code")
+  pendingBillingCycleMonths Int?         @map("pending_billing_cycle_months")
+  createdAt                 DateTime     @default(now()) @map("created_at")
+  updatedAt                 DateTime     @updatedAt @map("updated_at")
+  organization              Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([monthlyResetAt, status])
+  @@index([telegramUserId])
+  @@map("subscriptions")
+}
+
+model CreditPack {
+  id               String       @id @default(uuid())
+  organizationId   String       @map("organization_id")
+  packCode         String       @map("pack_code")
+  totalCredits     Int          @map("total_credits")
+  remainingCredits Int          @map("remaining_credits")
+  priceEtb         Int          @default(0) @map("price_etb")
+  sourcePaymentId  String?      @map("source_payment_id")
+  purchasedAt      DateTime     @default(now()) @map("purchased_at")
+  expiresAt        DateTime?    @map("expires_at")
+  expiredAt        DateTime?    @map("expired_at")
+  status           String       @default("ACTIVE")
+  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, status, expiresAt])
+  @@index([status, expiresAt])
+  @@map("credit_packs")
+}
+
+model UsageLedger {
+  id                   String       @id @default(uuid())
+  organizationId       String       @map("organization_id")
+  userId               String?      @map("user_id")
+  telegramUserId       BigInt?      @map("telegram_user_id")
+  idempotencyKey       String?      @unique @map("idempotency_key")
+  entryType            String       @map("entry_type")
+  allowanceSource      String       @map("allowance_source")
+  delta                Int
+  planDelta            Int          @default(0) @map("plan_delta")
+  topupDelta           Int          @default(0) @map("topup_delta")
+  balanceAfter         Int          @map("balance_after")
+  creditPackId         String?      @map("credit_pack_id")
+  verificationRecordId String?      @map("verification_record_id")
+  provider             String?
+  txnReference         String?      @map("txn_reference")
+  verificationResult   String?      @map("verification_result")
+  reason               String
+  createdAt            DateTime     @default(now()) @map("created_at")
+  organization         Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, createdAt])
+  @@index([userId, createdAt])
+  @@map("usage_ledger")
+}
+
+model BillingPayment {
+  id                 String       @id @default(uuid())
+  organizationId     String       @map("organization_id")
+  userId             String       @map("user_id")
+  kind               String
+  targetCode         String       @map("target_code")
+  billingCycleMonths Int          @default(1) @map("billing_cycle_months")
+  amountEtb          Int          @map("amount_etb")
+  provider           String
+  txnReference       String       @map("txn_reference")
+  status             String       @default("PENDING")
+  rejectionReason    String?      @map("rejection_reason")
+  verifiedByUserId   String?      @map("verified_by_user_id")
+  verifiedAt         DateTime?    @map("verified_at")
+  createdAt          DateTime     @default(now()) @map("created_at")
+  organization       Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, txnReference])
+  @@index([organizationId, createdAt])
+  @@index([status, createdAt])
+  @@map("billing_payments")
+}
+
+model AuditLog {
+  id                   String   @id @default(uuid())
+  actorUserId          String?  @map("actor_user_id")
+  actorTelegramId      BigInt?  @map("actor_telegram_id")
+  actorRole            String   @map("actor_role")
+  action               String
+  targetOrganizationId String?  @map("target_organization_id")
+  targetUserId         String?  @map("target_user_id")
+  metadata             Json?
+  createdAt            DateTime @default(now()) @map("created_at")
+
+  @@index([targetOrganizationId, createdAt])
+  @@index([action, createdAt])
+  @@map("audit_logs")
+}
+
+model FreeTierClaim {
+  telegramUserId      BigInt   @id @map("telegram_user_id")
+  firstOrganizationId String   @map("first_organization_id")
+  firstUserId         String   @map("first_user_id")
+  normalizedPhone     String?  @map("normalized_phone")
+  claimedAt           DateTime @default(now()) @map("claimed_at")
+
+  @@map("free_tier_claims")
 }

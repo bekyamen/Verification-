@@ -5,6 +5,8 @@
  * Characters inside inline code (backticks) do NOT need escaping.
  */
 
+import { formatQuotaExceededTelegram } from './billingMessages';
+
 /** Escape all Telegram MarkdownV2 reserved characters in a plain string. */
 export function esc(text: string | null | undefined): string {
   if (!text) return '';
@@ -386,6 +388,15 @@ export function formatVerificationResult({ httpStatus, result }: FormatOptions):
         `🔌 *UPSTREAM ERROR*\n\n` +
         `Could not reach the bank's verification API\\. Please retry in a moment\\.\n` +
         (message ? `\nDetails: _${message}_` : '')
+      );
+
+    case 'QUOTA_EXCEEDED':
+      if (result.balance) {
+        return formatQuotaExceededTelegram(result.balance, 'both');
+      }
+      return (
+        `⛔ *Verification Limit Reached / የማረጋገጫ ገደብ አልቋል*\n\n` +
+        `${message || 'You have 0 verifications left\\. Use /buy to view plans & top\\-up packs\\.'}`
       );
 
     case 'NEEDS_INPUT':
