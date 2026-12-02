@@ -743,6 +743,25 @@ describe('Manual Payment Submission + Automatic Verification', () => {
     assert.equal(sixth.ok, false);
     assert.equal(sixth.statusCode, 429);
     assert.equal(sixth.code, 'PAYMENT_ATTEMPT_LIMIT_REACHED');
+
+    // After the 15-minute cooldown window elapses, user can complete automatically without admin unlock
+    const afterCooldown = await verifyAndApplyBillingPayment({
+      organizationId: 'org-rate',
+      userId: 'user-rate',
+      kind: 'TOPUP_PACK',
+      targetCode: 'PACK_250',
+      provider: 'CBE',
+      proofText: 'FT26GOODAFTER',
+      now: new Date(t0.getTime() + 16 * 60_000),
+      verifierFn: async () => ({
+        status: 'VERIFIED',
+        amountExtracted: 250,
+        receiverAccount: '1000554433221',
+        date: new Date(t0.getTime() + 15 * 60_000),
+      }),
+    });
+    assert.equal(afterCooldown.ok, true);
+    assert.equal(afterCooldown.statusCode, 200);
   });
 
   it('preserves exact mixed case for CBE v2 receipt links/tokens and activates BASIC 250 ETB immediately', async () => {

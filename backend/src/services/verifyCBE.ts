@@ -68,9 +68,18 @@ function buildLegacyAgent(): https.Agent {
   return new https.Agent({ rejectUnauthorized: false, keepAlive: true });
 }
 
+function buildFallbackProxyAgent(): https.Agent | null {
+  const fallbackProxy = !CBE_PROXY_URL ? process.env.TELEBIRR_PROXY_URL?.trim() : null;
+  if (!fallbackProxy) return null;
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { HttpsProxyAgent } = require('https-proxy-agent');
+  return new HttpsProxyAgent(fallbackProxy);
+}
+
 // Keep-alive agents — reuses TCP connections across requests (saves ~300 ms handshake)
 const tokenAgent  = buildTokenAgent();
 const legacyAgent = buildLegacyAgent();
+const fallbackTokenAgent = buildFallbackProxyAgent();
 
 // ── Token-endpoint circuit breaker ────────────────────────────────────────────
 // Tracks consecutive network-level failures (ECONNABORTED, ETIMEDOUT, etc.).
@@ -385,6 +394,20 @@ async function extractFromHtmlSpa(html: string, token: string): Promise<VerifyRe
 // ── 1c. NEW CBE receipt token → JSON / PDF / SPA ─────────────────────────────
 
 async function verifyByToken(tokenInput: string): Promise<VerifyResult> {
+  const directRes = await verifyByTokenWithAgent(tokenInput, tokenAgent);
+  if (
+    !directRes.success &&
+    fallbackTokenAgent &&
+    directRes.statusCode !== 404 &&
+    (directRes.statusCode === 502 || directRes.statusCode === 503 || !directRes.statusCode)
+  ) {
+    logger.info('[CBE/token] Direct fetch failed upstream; retrying once via fallback proxy agent');
+    return verifyByTokenWithAgent(tokenInput, fallbackTokenAgent);
+  }
+  return directRes;
+}
+
+async function verifyByTokenWithAgent(tokenInput: string, activeAgent: https.Agent): Promise<VerifyResult> {
   // Clean token: strip URL or leading slashes (e.g. "v2-hfHCxHB8wsoQ4CTceO2v")
   const cleanToken = tokenInput
     .replace(/^https?:\/\/(?:mbreciept|mbreceipt)\.cbe\.com\.et\//i, '')
@@ -401,16 +424,16 @@ async function verifyByToken(tokenInput: string): Promise<VerifyResult> {
   // Real fast CBE public endpoint: https://mb.cbe.com.et/api/v1/transactions/public/transaction-detail/{token}
   const url = `${CBE_PUBLIC_API_BASE}/api/v1/transactions/public/transaction-detail/${cleanToken}`;
 
-  // ── Circuit-breaker check ────────────────────────────────────────────────────
-  if (circuitIsOpen()) {
-    logger.warn('[CBE/token] Circuit is OPEN — fast-failing to allow legacy/FT fallback');
+  // ── Circuit-breaker check (only skip direct attempts; allow fallback proxy) ──
+  if (activeAgent === tokenAgent && circuitIsOpen()) {
+    logger.warn('[CBE/token] Circuit is OPEN — fast-failing to allow legacy/FT/proxy fallback');
     return { success: false, error: 'CBE token endpoint unreachable (circuit open).', statusCode: 502 };
   }
 
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
     // Re-check circuit at the start of every retry: if attempt 1 opened it,
     // skip attempt 2 immediately instead of waiting for another full timeout.
-    if (attempt > 1 && circuitIsOpen()) {
+    if (attempt > 1 && activeAgent === tokenAgent && circuitIsOpen()) {
       logger.warn(`[CBE/token] Circuit opened during attempt ${attempt - 1} — skipping remaining retries`);
       break;
     }
@@ -419,7 +442,7 @@ async function verifyByToken(tokenInput: string): Promise<VerifyResult> {
 
       // Query the official public API with required headers
       const response = await axios.get(url, {
-        httpsAgent: tokenAgent,
+        httpsAgent: activeAgent,
         headers: {
           'Accept': 'application/json, text/plain, */*',
           'X-App-ID': CBE_APP_ID,

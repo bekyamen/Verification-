@@ -7,6 +7,7 @@ import {
   TopupPackCode,
   addMonths,
   getCalendarMonthStartEat,
+  getFailedPaymentAttemptWindowMinutes,
   getMaxFailedPaymentAttemptsPerHour,
   getNextCalendarMonthResetEat,
   getPaymentMaxAgeHours,
@@ -600,7 +601,8 @@ async function _verifyAndApplyBillingPaymentImpl(
   input: SubmitPaymentInput
 ): Promise<SubmitPaymentResult> {
   const now = input.now ?? new Date();
-  const oneHourAgo = new Date(now.getTime() - 60 * 60 * 1000);
+  const attemptWindowMinutes = getFailedPaymentAttemptWindowMinutes();
+  const attemptWindowStart = new Date(now.getTime() - attemptWindowMinutes * 60 * 1000);
 
   // 1. Resolve package + purchase intent
   let intentRecord: any = null;
@@ -707,7 +709,7 @@ async function _verifyAndApplyBillingPaymentImpl(
       (existing.status === 'PENDING' || existing.status === 'ESCALATED' || existing.status === 'REJECTED')
   );
 
-  // 4. Attempt rate limit (5 failed submissions per hour per user for new attempts;
+  // 4. Attempt rate limit (5 failed submissions within cooldown window for new attempts;
   // allow finishing an already-submitted PENDING/ESCALATED/REJECTED payment for the same user)
   const maxFailedAttempts = getMaxFailedPaymentAttemptsPerHour();
   const recentFailedAttempts =
@@ -716,7 +718,7 @@ async function _verifyAndApplyBillingPaymentImpl(
           where: {
             targetUserId: input.userId,
             action: 'PAYMENT_FAILED_ATTEMPT',
-            createdAt: { gte: oneHourAgo },
+            createdAt: { gte: attemptWindowStart },
           },
         })
       : 0;
@@ -726,14 +728,15 @@ async function _verifyAndApplyBillingPaymentImpl(
       type: 'RATE_LIMIT_EXCEEDED',
       userId: input.userId,
       organizationId: input.organizationId,
-      provider: input.provider,
-      details: `User reached ${recentFailedAttempts} failed payment submissions within 1 hour; blocked for admin review.`,
+      provider: effectiveProvider,
+      txnReference: cleanRef,
+      details: `User reached ${recentFailedAttempts} failed payment submissions within ${attemptWindowMinutes} minutes.`,
     });
     return {
       ok: false,
       statusCode: 429,
       code: 'PAYMENT_ATTEMPT_LIMIT_REACHED',
-      message: `Too many failed payment attempts (${maxFailedAttempts} in 1 hour). Please contact an admin for review.`,
+      message: `Too many failed payment attempts (${maxFailedAttempts} in ${attemptWindowMinutes} minutes). Please wait ${attemptWindowMinutes} minutes and try again — verification is automatic.`,
     };
   }
 

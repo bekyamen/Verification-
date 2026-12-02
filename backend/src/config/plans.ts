@@ -250,6 +250,11 @@ export function getMaxFailedPaymentAttemptsPerHour(): number {
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 5;
 }
 
+export function getFailedPaymentAttemptWindowMinutes(): number {
+  const parsed = Number(process.env.PAYMENT_FAILED_ATTEMPT_WINDOW_MINUTES);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 15;
+}
+
 export function getPendingPaymentMaxRetries(): number {
   const parsed = Number(process.env.PAYMENT_PENDING_MAX_RETRIES);
   return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : 3;
