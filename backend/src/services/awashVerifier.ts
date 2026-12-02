@@ -9,8 +9,10 @@ import {
 import logger from '../utils/logger';
 
 export function getAwashReceiptMaxAgeHours(): number {
-  const parsed = Number(process.env.AWASH_RECEIPT_MAX_AGE_HOURS);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 24;
+  const raw = process.env.AWASH_RECEIPT_MAX_AGE_HOURS;
+  if (raw === undefined || raw === '') return 0; // No expiration limit by default (matches CBE & Telebirr)
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
 /**
@@ -76,6 +78,7 @@ export function awashNamesMatch(receiptName: string, storedHolderName: string): 
 
 export interface AwashVerifierOptions extends AwashFetchDeps {
   now?: Date;
+  maxAgeHours?: number;
 }
 
 export class AwashVerifier implements ProviderVerifier {
@@ -153,8 +156,8 @@ export class AwashVerifier implements ProviderVerifier {
       `[AwashVerifier] Parsed receipt txnId=${receipt.transactionId} token=*${fetchRes.tokenLast4} amount=${receipt.amount} receiver=${receipt.receiverAccount} receiverName="${maskAwashName(receipt.receiverName)}"`
     );
 
-    // Check 5: Date window in UTC+3 and not in the future (run alongside/before account or after? Wait: check all checks consistently!)
-    const maxAgeHours = getAwashReceiptMaxAgeHours();
+    // Check 5: Date window in UTC+3 — reject future dates, and only enforce max age if configured (> 0)
+    const maxAgeHours = deps.maxAgeHours ?? getAwashReceiptMaxAgeHours();
     if (receipt.transactionDate.getTime() > now.getTime() + 60_000) {
       return {
         status: 'INVALID_RECEIPT',
@@ -178,7 +181,7 @@ export class AwashVerifier implements ProviderVerifier {
       };
     }
 
-    if (now.getTime() - receipt.transactionDate.getTime() > maxAgeHours * 60 * 60 * 1000) {
+    if (maxAgeHours > 0 && now.getTime() - receipt.transactionDate.getTime() > maxAgeHours * 60 * 60 * 1000) {
       return {
         status: 'INVALID_RECEIPT',
         code: 'RECEIPT_TOO_OLD',

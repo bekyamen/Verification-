@@ -543,10 +543,28 @@ describe('Awash Bank Receipt Verification', () => {
     assert.equal(underRes.result.shortfall, 20000);
     assert.equal(db.state.subscriptions.get('org-awash-1')?.usedInPeriod, 2);
 
-    // 4. Old date (>24h in UTC+3) -> MISMATCH RECEIPT_EXPIRED
+    // 4a. By default (no expiration limit), older Awash receipts verify cleanly when not previously used
+    verifierRegistry.AWASH = new AwashVerifier({
+      now: new Date('2026-12-20T20:00:00+03:00'), // 18 days after 2026-12-02 18:15:30
+      httpGet: async () => ({ status: 200, data: VALID_HTML }),
+    });
+    const oldAllowedRes = await processVerification({
+      branchId: 'br-awash-1',
+      cashierId: 'c1',
+      organizationId: 'org-awash-1',
+      provider: 'AWASH',
+      txnReference: '-TOKENOLDALLOW',
+      receiptUrl: 'https://awashpay.awashbank.com:8225/-TOKENOLDALLOW',
+    });
+    assert.equal(oldAllowedRes.status, 200);
+    assert.equal(oldAllowedRes.result.awashResult, 'VERIFIED');
+    assert.equal(db.state.subscriptions.get('org-awash-1')?.usedInPeriod, 3);
+
+    // 4b. When maxAgeHours is explicitly configured (>0), older receipts are rejected as RECEIPT_EXPIRED
     verifierRegistry.AWASH = new AwashVerifier({
       now: new Date('2026-12-03T20:00:00+03:00'), // >25h after 2026-12-02 18:15:30
-      httpGet: async () => ({ status: 200, data: VALID_HTML }),
+      maxAgeHours: 24,
+      httpGet: async () => ({ status: 200, data: VALID_HTML.replace('260811134936338', '260811134939999') }),
     });
     const oldRes = await processVerification({
       branchId: 'br-awash-1',
@@ -558,12 +576,12 @@ describe('Awash Bank Receipt Verification', () => {
     });
     assert.equal(oldRes.result.awashResult, 'MISMATCH');
     assert.equal(oldRes.result.mismatchReason, 'RECEIPT_EXPIRED');
-    assert.equal(db.state.subscriptions.get('org-awash-1')?.usedInPeriod, 3);
+    assert.equal(db.state.subscriptions.get('org-awash-1')?.usedInPeriod, 4);
 
     // 5. Future date -> MISMATCH FUTURE_DATE
     verifierRegistry.AWASH = new AwashVerifier({
       now: new Date('2026-12-02T17:00:00+03:00'), // before 18:15:30 EAT!
-      httpGet: async () => ({ status: 200, data: VALID_HTML }),
+      httpGet: async () => ({ status: 200, data: VALID_HTML.replace('260811134936338', '260811134938888') }),
     });
     const futureRes = await processVerification({
       branchId: 'br-awash-1',
@@ -575,7 +593,7 @@ describe('Awash Bank Receipt Verification', () => {
     });
     assert.equal(futureRes.result.awashResult, 'MISMATCH');
     assert.equal(futureRes.result.mismatchReason, 'FUTURE_DATE');
-    assert.equal(db.state.subscriptions.get('org-awash-1')?.usedInPeriod, 4);
+    assert.equal(db.state.subscriptions.get('org-awash-1')?.usedInPeriod, 5);
   });
 
   it('returns UNVERIFIABLE without retries or credit deduction on malformed HTML, and retries network/5xx before PROVIDER_ERROR', async () => {
