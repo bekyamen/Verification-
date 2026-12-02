@@ -646,7 +646,7 @@ async function loadHomeScreen() {
 // ── VERIFY PAYMENT SCREEN ────────────────────────────────────────────────────
 let _activeVerifyTab = 'photo';
 let _refSubMode = 'manual';
-let _manualProvider = 'CBE';
+let _manualProvider = '';
 let _verifyRange = 'today';
 
 const VERIFY_RANGE_LABELS = {
@@ -729,14 +729,12 @@ function switchRefSubMode(mode) {
 }
 
 function selectManualProvider(p) {
-  _manualProvider = p === 'TELEBIRR' ? 'TELEBIRR' : 'CBE';
+  const upper = String(p || '').toUpperCase();
+  _manualProvider = ['CBE', 'TELEBIRR', 'AWASH'].includes(upper) ? upper : '';
   haptic('selection');
-  const btnCbe = document.getElementById('vref-prov-cbe');
-  const btnTb = document.getElementById('vref-prov-telebirr');
-  const hidden = document.getElementById('vmanual-provider');
-  if (btnCbe) btnCbe.classList.toggle('active', _manualProvider === 'CBE');
-  if (btnTb) btnTb.classList.toggle('active', _manualProvider === 'TELEBIRR');
-  if (hidden) hidden.value = _manualProvider;
+  clearErrors(['vmanual-provider-err']);
+  const sel = document.getElementById('vmanual-provider');
+  if (sel && sel.value !== _manualProvider) sel.value = _manualProvider;
 }
 
 function formatEtbAmount(num) {
@@ -1383,24 +1381,36 @@ async function verifyStagedGalleryFile() {
 }
 
 async function submitVerifyManual() {
-  const provider = document.getElementById('vmanual-provider')?.value || 'CBE';
+  clearErrors(['vmanual-provider-err']);
+  const provider = document.getElementById('vmanual-provider')?.value || '';
   const txnReference = document.getElementById('vmanual-ref').value.trim();
   const amountStr = document.getElementById('vmanual-amount').value.trim();
   const amount = parseFloat(amountStr);
 
+  if (!provider) {
+    showErr('vmanual-provider-err', 'Please select a provider');
+    toast('Please select a provider');
+    haptic('error');
+    return;
+  }
   if (!txnReference) {
     toast('Please enter a transaction reference');
     haptic('error');
     return;
   }
-  if (isNaN(amount) || amount <= 0) {
+  if (provider !== 'AWASH' && (isNaN(amount) || amount <= 0)) {
     toast('Please enter a valid amount');
     haptic('error');
     return;
   }
 
   setLoading('vmanual-btn', true);
-  const { ok, data } = await api('POST', '/verify/manual', { provider, txnReference, amount });
+  const payload = { provider, txnReference };
+  if (!isNaN(amount) && amount > 0) {
+    if (provider === 'AWASH') payload.expectedAmount = amount;
+    else payload.amount = amount;
+  }
+  const { ok, data } = await api('POST', '/verify/manual', payload);
   setLoading('vmanual-btn', false);
 
   if (!ok) {
@@ -1515,19 +1525,26 @@ function renderAccounts() {
 }
 
 function openAddAccountModal() {
-  clearErrors(['modal-add-accnum-err', 'modal-add-holder-err']);
+  clearErrors(['modal-add-bank-err', 'modal-add-accnum-err', 'modal-add-holder-err']);
+  const bankEl = document.getElementById('modal-add-bank');
+  if (bankEl) bankEl.value = '';
   document.getElementById('modal-add-accnum').value = '';
   document.getElementById('modal-add-holder').value = '';
   openModal('modal-add-account');
 }
 
 async function submitAddAccountModal() {
-  clearErrors(['modal-add-accnum-err', 'modal-add-holder-err']);
+  clearErrors(['modal-add-bank-err', 'modal-add-accnum-err', 'modal-add-holder-err']);
   const bankName = document.getElementById('modal-add-bank').value;
   const accountNumber = document.getElementById('modal-add-accnum').value.trim();
   const accountHolderName = document.getElementById('modal-add-holder').value.trim();
 
   let valid = true;
+  if (!bankName) {
+    showErr('modal-add-bank-err', 'Please select a provider');
+    toast('Please select a provider');
+    valid = false;
+  }
   if (!accountNumber) {
     showErr('modal-add-accnum-err', 'Account number or phone is required');
     valid = false;

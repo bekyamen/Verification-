@@ -915,12 +915,15 @@
     </div>
 
     <div id="vref-panel-manual">
-      <label>Bank / Provider</label>
-      <div class="vp-prov-row">
-        <button id="vref-prov-cbe" type="button" class="vp-prov-btn active" onclick="selectManualProvider('CBE')">🏦 CBE Bank</button>
-        <button id="vref-prov-telebirr" type="button" class="vp-prov-btn" onclick="selectManualProvider('TELEBIRR')">📱 Telebirr</button>
-      </div>
-      <input id="vmanual-provider" type="hidden" value="CBE" />
+      <label for="vmanual-provider">Bank / Provider <span class="req">*</span></label>
+      <select id="vmanual-provider" onchange="selectManualProvider(this.value)">
+        <option value="">Please select a provider</option>
+        <option value="CBE">Commercial Bank of Ethiopia (CBE)</option>
+        <option value="TELEBIRR">Telebirr</option>
+        <option value="AWASH">Awash Bank (Beta)</option>
+      </select>
+      <div id="vmanual-provider-err" class="field-error"></div>
+      <div class="form-gap"></div>
 
       <label>Transaction Reference <span class="req">*</span></label>
       <input id="vmanual-ref" type="text" placeholder="e.g. FT26286ZF0XC or DA83..." />
@@ -1094,11 +1097,14 @@
     <h2>Add Receiving Account</h2>
     <p>Enter your bank details where customers send money.</p>
 
-    <label>Bank <span class="req">*</span></label>
-    <select id="modal-add-bank">
+    <label for="modal-add-bank">Bank / Provider <span class="req">*</span></label>
+    <select id="modal-add-bank" onchange="clearErrors(['modal-add-bank-err'])">
+      <option value="">Please select a provider</option>
       <option value="CBE">Commercial Bank of Ethiopia (CBE)</option>
       <option value="TELEBIRR">Telebirr</option>
+      <option value="AWASH">Awash Bank (Beta)</option>
     </select>
+    <div id="modal-add-bank-err" class="field-error"></div>
     <div class="form-gap"></div>
 
     <label>Account Number or Telebirr Phone <span class="req">*</span></label>

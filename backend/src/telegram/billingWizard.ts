@@ -315,7 +315,7 @@ export function registerBillingWizard(
 
     const provider = tokens[0].toUpperCase();
     if (provider !== 'CBE' && provider !== 'TELEBIRR') {
-      await ctx.reply('❌ First argument must be <b>CBE</b> or <b>TELEBIRR</b>.', { parse_mode: 'HTML' });
+      await ctx.reply('❌ Please select a provider first (<b>CBE</b> or <b>TELEBIRR</b>).', { parse_mode: 'HTML' });
       return;
     }
 
@@ -483,7 +483,15 @@ export async function handlePendingBillingProofText(ctx: Context): Promise<boole
     pendingProofByChat.delete(chatId);
     return false;
   }
-  if (!session.provider) return false;
+  if (!session.provider) {
+    const kb = new InlineKeyboard()
+      .text('🏦 CBE', `buy_prov:${session.purchaseIntentId || 'intent'}:CBE`)
+      .text('📱 Telebirr', `buy_prov:${session.purchaseIntentId || 'intent'}:TELEBIRR`)
+      .row()
+      .text('❌ Cancel', `buy_cancel:${session.purchaseIntentId || 'intent'}`);
+    await ctx.reply('⚠️ Please select a provider first (CBE or Telebirr).', { reply_markup: kb });
+    return true;
+  }
 
   await ctx.reply('⏳ Verifying your payment automatically...');
   const res = await submitPaymentAndApply({

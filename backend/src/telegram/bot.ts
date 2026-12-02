@@ -163,7 +163,6 @@ async function sendRegisterPrompt(ctx: Context, bot: Bot): Promise<void> {
 // ── Account registration wizard ───────────────────────────────────────────────
 
 type BankProvider = 'CBE' | 'TELEBIRR' | 'BOA' | 'AWASH';
-const ACCOUNT_PROVIDERS: BankProvider[] = ['CBE', 'TELEBIRR', 'BOA', 'AWASH'];
 
 type WizardStep = 'provider' | 'accountNumber' | 'holderName';
 
@@ -177,8 +176,57 @@ interface WizardState {
 const WIZARD_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
 const wizardSessions = new Map<number, WizardState>();
 
+interface ManualVerifySession {
+  step: 'provider' | 'reference';
+  provider?: Provider;
+  expiresAt: number;
+}
+const manualSessions = new Map<number, ManualVerifySession>();
+
 function startWizard(chatId: number): void {
+  manualSessions.delete(chatId);
   wizardSessions.set(chatId, { step: 'provider', expiresAt: Date.now() + WIZARD_TIMEOUT_MS });
+}
+
+function startManualWizard(chatId: number): void {
+  wizardSessions.delete(chatId);
+  manualSessions.set(chatId, { step: 'provider', expiresAt: Date.now() + WIZARD_TIMEOUT_MS });
+}
+
+function getManualWizard(chatId: number): ManualVerifySession | null {
+  const session = manualSessions.get(chatId);
+  if (!session) return null;
+  if (Date.now() > session.expiresAt) {
+    manualSessions.delete(chatId);
+    return null;
+  }
+  session.expiresAt = Date.now() + WIZARD_TIMEOUT_MS;
+  return session;
+}
+
+function clearManualWizard(chatId: number): void {
+  manualSessions.delete(chatId);
+}
+
+function buildAddAccountProviderKeyboard(): InlineKeyboard {
+  return new InlineKeyboard()
+    .text('🏦 CBE', 'addacc_prov:CBE')
+    .text('📱 Telebirr', 'addacc_prov:TELEBIRR')
+    .row()
+    .text('🏦 Awash Bank (Beta)', 'addacc_prov:AWASH')
+    .text('🏦 BOA', 'addacc_prov:BOA')
+    .row()
+    .text('❌ Cancel', 'addacc_cancel');
+}
+
+function buildManualProviderKeyboard(): InlineKeyboard {
+  return new InlineKeyboard()
+    .text('🏦 CBE', 'manual_prov:CBE')
+    .text('📱 Telebirr', 'manual_prov:TELEBIRR')
+    .row()
+    .text('🏦 Awash Bank (Beta)', 'manual_prov:AWASH')
+    .row()
+    .text('❌ Cancel', 'manual_cancel');
 }
 
 function getWizard(chatId: number): WizardState | null {
@@ -517,12 +565,39 @@ export function createBot(): Bot {
     await ctx.reply(
       `🏦 *Register a Receiving Account*\n\n` +
       `Business: *${escMd(userCtx.organizationName)}*\n\n` +
-      `Which bank/provider?\n\n` +
-      `Reply with one of:\n` +
-      `\`CBE\` · \`TELEBIRR\` · \`AWASH\` \\(beta\\) · \`BOA\`\n\n` +
-      `Or send /cancel to abort\\.`,
+      `Please select a provider:`,
+      { parse_mode: 'MarkdownV2', reply_markup: buildAddAccountProviderKeyboard() }
+    );
+  });
+
+  bot.callbackQuery(/^addacc_prov:(CBE|TELEBIRR|AWASH|BOA)$/, async (ctx) => {
+    await ctx.answerCallbackQuery().catch(() => {});
+    const chatId = ctx.chat?.id;
+    const fromId = ctx.from?.id;
+    if (!chatId || !fromId) return;
+
+    const userCtx = await resolveUserContext(fromId);
+    if (!userCtx || !userCtx.isAdmin) {
+      await ctx.reply('🔒 Only registered business admins can save receiving accounts\\.', { parse_mode: 'MarkdownV2' });
+      return;
+    }
+
+    const chosen = ctx.match[1] as BankProvider;
+    wizardSessions.set(chatId, {
+      step: 'accountNumber',
+      provider: chosen,
+      expiresAt: Date.now() + WIZARD_TIMEOUT_MS,
+    });
+    await ctx.reply(
+      `✏️ Enter the *${escMd(chosen)}* account number or phone \\(or /cancel\\):`,
       { parse_mode: 'MarkdownV2' }
     );
+  });
+
+  bot.callbackQuery('addacc_cancel', async (ctx) => {
+    await ctx.answerCallbackQuery('Cancelled').catch(() => {});
+    if (ctx.chat?.id) clearWizard(ctx.chat.id);
+    await ctx.reply('❌ Account registration cancelled\\.', { parse_mode: 'MarkdownV2' });
   });
 
   // ── /cancel — abort active wizard ──────────────────────────────────────────
@@ -530,6 +605,7 @@ export function createBot(): Bot {
     const chatId = ctx.chat!.id;
     const hadWizard = wizardSessions.has(chatId);
     if (hadWizard) clearWizard(chatId);
+    clearManualWizard(chatId);
     clearBillingProofSession(chatId);
     await ctx.reply('❌ Cancelled\\.', { parse_mode: 'MarkdownV2' });
   });
@@ -553,35 +629,55 @@ export function createBot(): Bot {
     isBotPlatformAdmin,
   });
 
-  // ── /manual PROVIDER TXN_REF [AMOUNT] ──────────────────────────────────────
+  // ── /manual [PROVIDER TXN_REF [AMOUNT]] ────────────────────────────────────
   bot.command('manual', async (ctx) => {
-    const args = ctx.match?.trim().split(/\s+/) ?? [];
+    const rawMatch = ctx.match?.trim() ?? '';
+    const args = rawMatch ? rawMatch.split(/\s+/) : [];
+    const chatId = ctx.chat!.id;
 
-    if (args.length < 2) {
-      await ctx.reply(
-        `❌ *Invalid format*\n\n` +
-        `Usage: \`/manual PROVIDER TXN\\_REF \\[AMOUNT\\]\`\n\n` +
-        `Example: \`/manual CBE FT26300XXXXXX 1500\`\n\n` +
-        `Supported providers: \`${SUPPORTED_PROVIDERS.join(' · ')}\``,
-        { parse_mode: 'MarkdownV2' }
-      );
+    if (args.length === 0) {
+      const userCtx = await resolveUserContext(ctx.from?.id);
+      if (!userCtx) {
+        await sendRegisterPrompt(ctx, bot);
+        return;
+      }
+      startManualWizard(chatId);
+      await ctx.reply('🏦 *Manual Verification*\n\nPlease select a provider:', {
+        parse_mode: 'MarkdownV2',
+        reply_markup: buildManualProviderKeyboard(),
+      });
       return;
     }
 
     const providerArg = args[0].toUpperCase();
-    const rawRefArg = providerArg === 'AWASH' ? args[1] : args[1].toUpperCase();
-    const dissectedAwash = providerArg === 'AWASH' ? dissectPayload(rawRefArg) : null;
-    const txnRef = providerArg === 'AWASH' && dissectedAwash?.txnReference ? dissectedAwash.txnReference : rawRefArg;
-    const amount      = args[2] ? parseFloat(args[2]) : undefined;
-
     if (!SUPPORTED_PROVIDERS.includes(providerArg as Provider)) {
+      startManualWizard(chatId);
       await ctx.reply(
-        `❌ Unknown provider: \`${providerArg}\`\n\n` +
-        `Supported: \`${SUPPORTED_PROVIDERS.join(' · ')}\``,
+        `⚠️ *Please select a provider*\n\n\`${escMd(providerArg)}\` is not a selected provider\\. Choose one below or pass \`/manual CBE FT... [AMOUNT]\`:`,
+        { parse_mode: 'MarkdownV2', reply_markup: buildManualProviderKeyboard() }
+      );
+      return;
+    }
+
+    if (args.length < 2) {
+      manualSessions.set(chatId, {
+        step: 'reference',
+        provider: providerArg as Provider,
+        expiresAt: Date.now() + WIZARD_TIMEOUT_MS,
+      });
+      await ctx.reply(
+        providerArg === 'AWASH'
+          ? `✏️ Send the *AWASH* receipt link \\(https://awashpay\\.awashbank\\.com:8225/\\.\\.\\.\\) optionally followed by expected amount:`
+          : `✏️ Send the *${escMd(providerArg)}* transaction reference optionally followed by expected amount:`,
         { parse_mode: 'MarkdownV2' }
       );
       return;
     }
+
+    const rawRefArg = providerArg === 'AWASH' ? args[1] : args[1].toUpperCase();
+    const dissectedAwash = providerArg === 'AWASH' ? dissectPayload(rawRefArg) : null;
+    const txnRef = providerArg === 'AWASH' && dissectedAwash?.txnReference ? dissectedAwash.txnReference : rawRefArg;
+    const amount      = args[2] ? parseFloat(args[2]) : undefined;
 
     const fromId  = ctx.from?.id;
     const userCtx = await resolveUserContext(fromId);
@@ -619,6 +715,38 @@ export function createBot(): Bot {
       logger.error(`[telegram] manual error: ${err.message}`);
       await ctx.reply('🆘 An internal error occurred\\. Please try again\\.', { parse_mode: 'MarkdownV2' });
     }
+  });
+
+  bot.callbackQuery(/^manual_prov:(CBE|TELEBIRR|AWASH)$/, async (ctx) => {
+    await ctx.answerCallbackQuery().catch(() => {});
+    const chatId = ctx.chat?.id;
+    const fromId = ctx.from?.id;
+    if (!chatId || !fromId) return;
+
+    const userCtx = await resolveUserContext(fromId);
+    if (!userCtx) {
+      await sendRegisterPrompt(ctx, bot);
+      return;
+    }
+
+    const chosen = ctx.match[1] as Provider;
+    manualSessions.set(chatId, {
+      step: 'reference',
+      provider: chosen,
+      expiresAt: Date.now() + WIZARD_TIMEOUT_MS,
+    });
+    await ctx.reply(
+      chosen === 'AWASH'
+        ? `✏️ Paste the *AWASH* receipt link \\(https://awashpay\\.awashbank\\.com:8225/\\.\\.\\.\\) optionally followed by expected amount \\(or /cancel\\):`
+        : `✏️ Enter the *${escMd(chosen)}* transaction reference optionally followed by expected amount \\(e\\.g\\. \`${chosen === 'CBE' ? 'FT26300XXXXX 1500' : 'DA83XXXXXX 500'}\`, or /cancel\\):`,
+      { parse_mode: 'MarkdownV2' }
+    );
+  });
+
+  bot.callbackQuery('manual_cancel', async (ctx) => {
+    await ctx.answerCallbackQuery('Cancelled').catch(() => {});
+    if (ctx.chat?.id) clearManualWizard(ctx.chat.id);
+    await ctx.reply('❌ Manual verification cancelled\\.', { parse_mode: 'MarkdownV2' });
   });
 
   // ── Contact handler: quietly record and delete Telegram shared contacts ─────
@@ -805,19 +933,9 @@ export function createBot(): Bot {
       const userCtx = await resolveUserContext(fromId);
 
       if (session.step === 'provider') {
-        const input = text.toUpperCase() as BankProvider;
-        if (!ACCOUNT_PROVIDERS.includes(input)) {
-          await ctx.reply(
-            `❌ Unknown provider \`${text}\`\\.\n\nPlease reply with one of: \`CBE\` · \`TELEBIRR\` · \`BOA\` · \`AWASH\``,
-            { parse_mode: 'MarkdownV2' }
-          );
-          return;
-        }
-        session.provider = input;
-        session.step = 'accountNumber';
         await ctx.reply(
-          `✏️ Enter the *${input}* account number or phone:`,
-          { parse_mode: 'MarkdownV2' }
+          `⚠️ *Please select a provider* from the menu below \\(or send /cancel\\):`,
+          { parse_mode: 'MarkdownV2', reply_markup: buildAddAccountProviderKeyboard() }
         );
         return;
       }
@@ -891,6 +1009,60 @@ export function createBot(): Bot {
         }
         return;
       }
+    }
+
+    // ── Manual verification wizard intercept ──────────────────────────────────
+    const manualSession = getManualWizard(chatId);
+    if (manualSession) {
+      if (manualSession.step === 'provider' || !manualSession.provider) {
+        await ctx.reply(
+          `⚠️ *Please select a provider* from the menu below \\(or send /cancel\\):`,
+          { parse_mode: 'MarkdownV2', reply_markup: buildManualProviderKeyboard() }
+        );
+        return;
+      }
+
+      const userCtx = await resolveUserContext(fromId);
+      if (!userCtx) {
+        clearManualWizard(chatId);
+        await sendRegisterPrompt(ctx, bot);
+        return;
+      }
+
+      const parts = text.trim().split(/\s+/);
+      const prov = manualSession.provider;
+      const rawRefArg = prov === 'AWASH' ? parts[0] : parts[0].toUpperCase();
+      const dissectedAwash = prov === 'AWASH' ? dissectPayload(text) : null;
+      const txnRef = prov === 'AWASH' && dissectedAwash?.txnReference ? dissectedAwash.txnReference : rawRefArg;
+      const amountVal = parts[1] ? parseFloat(parts[1]) : undefined;
+      const amount = amountVal !== undefined && !isNaN(amountVal) && amountVal > 0 ? amountVal : undefined;
+      clearManualWizard(chatId);
+
+      await sendTyping(ctx);
+      await ctx.reply('⏳ Verifying manual entry\\.\\.\\.', { parse_mode: 'MarkdownV2' });
+      try {
+        const outcome = await processVerification({
+          branchId: userCtx.branchId,
+          cashierId: userCtx.userId,
+          organizationId: userCtx.organizationId,
+          telegramUserId: userCtx.telegramId,
+          provider: prov as any,
+          txnReference: txnRef,
+          receiptUrl: prov === 'AWASH' ? (dissectedAwash?.receiptUrl || rawRefArg) : undefined,
+          tokenHash: dissectedAwash?.tokenHash,
+          amount,
+          expectedAmount: amount,
+          rawText: prov === 'AWASH' ? text : 'TELEGRAM_MANUAL_ENTRY',
+        });
+        logger.info(`[telegram] guided manual result: ${formatStatusLine(outcome.result)}`);
+        await ctx.reply(formatVerificationResult({ httpStatus: outcome.status, result: outcome.result }), {
+          parse_mode: 'MarkdownV2',
+        });
+      } catch (err: any) {
+        logger.error(`[telegram] guided manual error: ${err.message}`);
+        await ctx.reply('🆘 An internal error occurred\\. Please try again\\.', { parse_mode: 'MarkdownV2' });
+      }
+      return;
     }
 
     // ── Normal verification path ───────────────────────────────────────────────
