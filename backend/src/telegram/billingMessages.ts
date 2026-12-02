@@ -126,8 +126,12 @@ export function formatBuyCatalogTelegram(lang: Lang = 'both'): string {
   const payAccLines =
     catalog.paymentAccounts.length > 0
       ? catalog.paymentAccounts
-          .map((a) => `• *${a.provider}*: \`${esc(a.accountNumber)}\` \\(${esc(a.accountHolderName)}\\)`)
-          .join('\n')
+          .map((a) =>
+            a.provider === 'CBE'
+              ? `🏦 *Commercial Bank of Ethiopia \\(CBE\\)*\nAccount number: \`${esc(a.accountNumber)}\`\nAccount name: ${esc(a.accountHolderName)}`
+              : `📱 *Telebirr*\nPhone number: \`${esc(a.accountNumber)}\`\nAccount name: ${esc(a.accountHolderName)}`
+          )
+          .join('\n\n')
       : '• _Contact support or use the Mini App Plans tab to pay_';
 
   const title =
@@ -140,11 +144,11 @@ export function formatBuyCatalogTelegram(lang: Lang = 'both'): string {
   return (
     `${title}\n\n` +
     `${md.join('\n')}\n\n` +
-    `*How to Pay / እንዴት መክፈል ይቻላል:*\n` +
-    `1️⃣ Transfer the exact plan or pack amount to:\n${payAccLines}\n` +
-    `2️⃣ Submit your payment reference:\n` +
-    `\`/pay CBE FT26300XXXXX PACK_250\`\n` +
-    `\`/pay TELEBIRR TXN123456 LITE 1\`\n` +
-    `Or open the Mini App *Plans & Top\\-Up* screen\\.`
+    `*Pay to one of these accounts only:*\n\n` +
+    `${payAccLines}\n\n` +
+    `*How to pay:*\n` +
+    `• Send the exact amount of your plan or top\\-up pack to one of the accounts above\\.\n` +
+    `• Pick a package below or use \`/pay CBE <CODE> <REF_OR_SMS>\` \\/ \`/pay TELEBIRR <CODE> <REF_OR_SMS>\`\\.\n` +
+    `• Your plan or top\\-up is activated automatically once verified\\. Payments sent to any other account cannot be verified\\.`
   );
 }

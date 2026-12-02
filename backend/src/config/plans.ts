@@ -165,14 +165,14 @@ export interface PlatformBillingAccount {
 
 export function getPlatformBillingAccounts(): PlatformBillingAccount[] {
   const accounts: PlatformBillingAccount[] = [];
-  const cbeAcc = (process.env.BILLING_CBE_ACCOUNT || '').trim();
-  const cbeHolder = (process.env.BILLING_CBE_HOLDER || 'Paycheck Billing').trim();
+  const cbeAcc = (process.env.BILLING_CBE_ACCOUNT ?? '1000299949374').trim();
+  const cbeHolder = (process.env.BILLING_CBE_HOLDER ?? 'Bereket Terefe').trim();
   if (cbeAcc) {
     accounts.push({ provider: 'CBE', accountNumber: cbeAcc, accountHolderName: cbeHolder });
   }
 
-  const tbAcc = (process.env.BILLING_TELEBIRR_ACCOUNT || '').trim();
-  const tbHolder = (process.env.BILLING_TELEBIRR_HOLDER || 'Paycheck Billing').trim();
+  const tbAcc = (process.env.BILLING_TELEBIRR_ACCOUNT ?? '0940395625').trim();
+  const tbHolder = (process.env.BILLING_TELEBIRR_HOLDER ?? 'Bereket Terefe').trim();
   if (tbAcc) {
     accounts.push({ provider: 'TELEBIRR', accountNumber: tbAcc, accountHolderName: tbHolder });
   }

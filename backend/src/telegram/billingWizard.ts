@@ -204,28 +204,40 @@ export function registerBillingWizard(
     }
 
     const msgLines = [
-      `🧾 <b>Order Started: ${escapeHtml(pkgLabel)}</b>`,
-      `Amount to pay: <b>${intent.requiredAmountEtb.toLocaleString('en-US')} ETB</b>`,
+      `🧾 <b>${escapeHtml(pkgLabel)} — ${intent.requiredAmountEtb.toLocaleString('en-US')} ETB</b>`,
       '',
-      `<b>Pay to either account below:</b>`,
+      `<b>Pay to one of these accounts only</b>`,
+      '',
       cbeAcc
-        ? `🏦 <b>CBE</b>: <code>${escapeHtml(cbeAcc.accountNumber)}</code> — ${escapeHtml(cbeAcc.accountHolderName)}`
+        ? [
+            `🏦 <b>Commercial Bank of Ethiopia (CBE)</b>`,
+            `Account number: <code>${escapeHtml(cbeAcc.accountNumber)}</code>`,
+            `Account name: ${escapeHtml(cbeAcc.accountHolderName)}`,
+          ].join('\n')
         : '',
+      cbeAcc && tbAcc ? '' : '',
       tbAcc
-        ? `📱 <b>Telebirr</b>: <code>${escapeHtml(tbAcc.accountNumber)}</code> — ${escapeHtml(tbAcc.accountHolderName)}`
+        ? [
+            `📱 <b>Telebirr</b>`,
+            `Phone number: <code>${escapeHtml(tbAcc.accountNumber)}</code>`,
+            `Account name: ${escapeHtml(tbAcc.accountHolderName)}`,
+          ].join('\n')
         : '',
       '',
+      `<b>How to pay</b>`,
+      `• Send the exact amount of your plan or top-up pack to one of the accounts above.`,
+      `• Return here and choose CBE or Telebirr below, whichever you paid with.`,
+      `• Enter the reference number or paste the confirmation SMS, and we will verify your payment automatically. Payments sent to any other account cannot be verified.`,
       lang !== 'en'
-        ? `ክፍያውን ከፈጸሙ በኋላ ከታች ባሉት ቁልፎች የከፈሉበትን መንገድ (CBE ወይም Telebirr) ይምረጡ።`
+        ? `\n<i>ክፍያውን ከላይ ወደተጠቀሱት ሂሳቦች ብቻ ከላኩ በኋላ የከፈሉበትን መንገድ (CBE ወይም Telebirr) ይምረጡ።</i>`
         : '',
-      `After paying, choose which provider you paid with below:`,
     ]
-      .filter(Boolean)
+      .filter((l) => l !== '')
       .join('\n');
 
     const kb = new InlineKeyboard()
-      .text('🏦 I Paid via CBE', `buy_prov:${intent.id}:CBE`)
-      .text('📱 I Paid via Telebirr', `buy_prov:${intent.id}:TELEBIRR`)
+      .text('🏦 CBE', `buy_prov:${intent.id}:CBE`)
+      .text('📱 Telebirr', `buy_prov:${intent.id}:TELEBIRR`)
       .row()
       .text('❌ Cancel', `buy_cancel:${intent.id}`);
 
