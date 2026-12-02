@@ -131,27 +131,88 @@ const toNumber = (v: unknown): number | undefined => {
   return undefined;
 };
 
-const toDate = (v: unknown): Date | undefined => {
-  if (!v) return undefined;
-  const d = new Date(v as any);
-  return Number.isNaN(d.getTime()) ? undefined : d;
-};
-
 /**
- * Parses CBE's processingDate field which comes back as "YYYYMMDD" (e.g. "20260928").
- * Falls back to a generic Date parse for any other date-like value.
+ * Parse Ethiopian/CBE date strings reliably into UTC Date objects:
+ * - "YYYYMMDD" -> UTC midnight (2026-12-02T00:00:00.000Z)
+ * - "DD/MM/YYYY[, HH:mm[:ss][ AM|PM]]" or "DD-MM-YYYY..." -> Ethiopia time (UTC+3)
+ * - "YYYY-MM-DD HH:mm[:ss]" without timezone -> Ethiopia time (UTC+3)
+ * - Full ISO strings with Z / offset -> native Date
  */
-const parseCBEDate = (v: unknown): Date | undefined => {
+export const parseCBEDate = (v: unknown): Date | undefined => {
   if (!v) return undefined;
-  if (Array.isArray(v) && v.length > 0) return parseCBEDate(v[0]);
+  if (v instanceof Date) return Number.isNaN(v.getTime()) ? undefined : v;
+  if (Array.isArray(v)) {
+    for (const item of v) {
+      const parsed = parseCBEDate(item);
+      if (parsed) return parsed;
+    }
+    return undefined;
+  }
+
   const s = String(v).trim();
+  if (!s) return undefined;
+
+  // Compact YYYYMMDD (e.g. processingDate: "20261202")
   if (/^\d{8}$/.test(s)) {
-    const iso = `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+    const iso = `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}T00:00:00.000Z`;
     const d = new Date(iso);
     return Number.isNaN(d.getTime()) ? undefined : d;
   }
-  return toDate(v);
+
+  // DD/MM/YYYY or DD-MM-YYYY with optional time (Ethiopian CBE/PDF format)
+  const dmy = s.match(
+    /^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?:[,\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?)?$/i
+  );
+  if (dmy) {
+    const a = parseInt(dmy[1], 10);
+    const b = parseInt(dmy[2], 10);
+    const year = parseInt(dmy[3], 10);
+    // In Ethiopia DD/MM/YYYY is standard; only swap if month slot > 12 (clearly MM/DD/YYYY)
+    const day = b > 12 && a <= 12 ? b : a;
+    const month = b > 12 && a <= 12 ? a : b;
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      let hour = dmy[4] ? parseInt(dmy[4], 10) : 0;
+      const min = dmy[5] ? parseInt(dmy[5], 10) : 0;
+      const sec = dmy[6] ? parseInt(dmy[6], 10) : 0;
+      const ampm = dmy[7]?.toUpperCase();
+      if (ampm === 'PM' && hour < 12) hour += 12;
+      if (ampm === 'AM' && hour === 12) hour = 0;
+
+      if (!dmy[4]) {
+        const dateOnly = new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+        return Number.isNaN(dateOnly.getTime()) ? undefined : dateOnly;
+      }
+      // Receipt times without offset are in Ethiopia Time (UTC+3)
+      const utcMs = Date.UTC(year, month - 1, day, hour - 3, min, sec, 0);
+      const parsed = new Date(utcMs);
+      return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+    }
+  }
+
+  // YYYY-MM-DD HH:mm[:ss] without explicit timezone -> Ethiopia Time (UTC+3)
+  const ymdLocal = s.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (ymdLocal) {
+    const year = parseInt(ymdLocal[1], 10);
+    const month = parseInt(ymdLocal[2], 10);
+    const day = parseInt(ymdLocal[3], 10);
+    const hour = parseInt(ymdLocal[4], 10);
+    const min = parseInt(ymdLocal[5], 10);
+    const sec = ymdLocal[6] ? parseInt(ymdLocal[6], 10) : 0;
+    const parsed = new Date(Date.UTC(year, month - 1, day, hour - 3, min, sec, 0));
+    return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+  }
+
+  // YYYY-MM-DD (date-only)
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const parsed = new Date(`${s}T00:00:00.000Z`);
+    return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+  }
+
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? undefined : d;
 };
+
+const toDate = (v: unknown): Date | undefined => parseCBEDate(v);
 
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -185,11 +246,19 @@ function tryExtractFromJsonObject(obj: any, token: string): VerifyResult | null 
   return {
     success: true,
     payer:           d.debitAccountHolder  ?? d.debitAccountName  ?? d.payerName   ?? d.senderName  ?? undefined,
-    payerAccount:    d.debitAccountNo      ?? d.payerAccount      ?? undefined,
-    receiver:        d.creditAccountHolder ?? d.creditAccountName ?? d.receiverName ?? undefined,
-    receiverAccount: d.creditAccountNo     ?? d.receiverAccount   ?? undefined,
+    payerAccount:    d.debitAccountNo      ?? d.payerAccount      ?? d.debitAccount ?? undefined,
+    receiver:        d.creditAccountHolder ?? d.creditAccountName ?? d.receiverName ?? d.beneficiaryName ?? undefined,
+    receiverAccount: d.creditAccountNo     ?? d.receiverAccount   ?? d.creditAccount ?? d.creditAccountNumber ?? d.receiverAccountNo ?? d.beneficiaryAccount ?? d.toAccount ?? undefined,
     amount,
-    date:      parseCBEDate(d.processingDate ?? d.transactionDate ?? d.date ?? d.dateTime),
+    date:      parseCBEDate([
+      ...(Array.isArray(d.dateTimes) ? d.dateTimes : []),
+      d.transactionDate,
+      d.dateTime,
+      d.date,
+      d.createdAt,
+      d.completedAt,
+      d.processingDate,
+    ]),
     reference: d.id ?? d.transactionId ?? d.reference ?? token,
     reason:    Array.isArray(d.paymentDetails)
       ? d.paymentDetails.join(' ')
@@ -441,16 +510,23 @@ async function verifyByToken(tokenInput: string): Promise<VerifyResult> {
         return { success: false, error: 'CBE API response missing amount.', statusCode: 502 };
       }
 
-      // Real API: date is in dateTimes array or processingDate ("YYYYMMDD"), names use "Holder" suffix
-      const dateTimeStr = Array.isArray(d.dateTimes) && d.dateTimes[0] ? d.dateTimes[0] : (d.processingDate ?? d.transactionDate ?? d.date ?? d.dateTime);
-      const parsedDate = parseCBEDate(dateTimeStr);
+      // Real API: prefer full timestamps in dateTimes/transactionDate/dateTime before date-only processingDate
+      const parsedDate = parseCBEDate([
+        ...(Array.isArray(d.dateTimes) ? d.dateTimes : []),
+        d.transactionDate,
+        d.dateTime,
+        d.date,
+        d.createdAt,
+        d.completedAt,
+        d.processingDate,
+      ]);
 
       return {
         success: true,
         payer:          d.debitAccountHolder  ?? d.debitAccountName  ?? d.payerName    ?? d.senderName   ?? undefined,
-        payerAccount:   d.debitAccountNo      ?? d.payerAccount      ?? undefined,
-        receiver:       d.creditAccountHolder ?? d.creditAccountName ?? d.receiverName ?? undefined,
-        receiverAccount: d.creditAccountNo    ?? d.receiverAccount   ?? undefined,
+        payerAccount:   d.debitAccountNo      ?? d.payerAccount      ?? d.debitAccount ?? undefined,
+        receiver:       d.creditAccountHolder ?? d.creditAccountName ?? d.receiverName ?? d.beneficiaryName ?? undefined,
+        receiverAccount: d.creditAccountNo    ?? d.receiverAccount   ?? d.creditAccount ?? d.creditAccountNumber ?? d.receiverAccountNo ?? d.beneficiaryAccount ?? d.toAccount ?? undefined,
         amount,
         date: parsedDate,
         reference: d.id ?? d.transactionId ?? d.reference ?? cleanToken,
@@ -665,7 +741,7 @@ function parseCbePdfText(text: string): VerifyResult {
   );
 
   const receiverAccount = grab(
-    /(?:Credit\s*Account\s*(?:No\.?|Number)|Receiver(?:'?s)?\s*Account|Beneficiary\s*Account)[:\s]+([\d*X]{5,20})/im
+    /(?:Credit\s*Account(?:\s*(?:No\.?|Number))?|Receiver(?:'?s)?\s*Account(?:\s*(?:No\.?|Number))?|Beneficiary\s*Account(?:\s*(?:No\.?|Number))?)[:\s]+([\d*X]{5,20})/im
   );
 
   // ── Narrative ─────────────────────────────────────────────────────────────

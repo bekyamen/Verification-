@@ -18,6 +18,7 @@ import {
   runPendingPaymentsRetryJob,
   verifyAndApplyBillingPayment,
 } from '../src/services/paymentVerification.service';
+import { parseCBEDate } from '../src/services/verifyCBE';
 import { getOrganizationBalance } from '../src/services/quota.service';
 
 interface TestDbState {
@@ -125,6 +126,20 @@ function buildTestDb() {
     },
     purchaseIntent: {
       findUnique: async ({ where }: any) => state.purchaseIntents.get(where.id) ?? null,
+      findFirst: async ({ where }: any = {}) => {
+        const list = Array.from(state.purchaseIntents.values()).filter((p) => {
+          if (where?.organizationId && p.organizationId !== where.organizationId) return false;
+          if (where?.userId && p.userId !== where.userId) return false;
+          if (where?.kind && p.kind !== where.kind) return false;
+          if (where?.targetCode && p.targetCode !== where.targetCode) return false;
+          if (where?.billingCycleMonths !== undefined && p.billingCycleMonths !== where.billingCycleMonths) return false;
+          if (where?.status?.in && !where.status.in.includes(p.status)) return false;
+          if (where?.createdAt?.gte && new Date(p.createdAt) < where.createdAt.gte) return false;
+          return true;
+        });
+        list.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+        return list[0] ? { ...list[0] } : null;
+      },
       create: async ({ data }: any) => {
         const rec = { id: nextId('intent'), createdAt: new Date(), updatedAt: new Date(), ...data };
         state.purchaseIntents.set(rec.id, rec);
@@ -827,5 +842,109 @@ describe('Manual Payment Submission + Automatic Verification', () => {
     const updatedRow = await db.txClient.billingPayment.findUnique({ where: { id: stuck.id } });
     assert.equal(updatedRow?.status, 'VERIFIED');
     assert.equal(updatedRow?.txnReference, mixedCaseToken);
+  });
+
+  it('parses Ethiopian DD/MM/YYYY CBE dates, reuses open PurchaseIntent, and completes previously REJECTED/PENDING payment even after 5 failures', async () => {
+    // 1. DD/MM/YYYY must parse 02/12/2026 as December 2, not February 12 (EAT UTC+3)
+    const decDate = parseCBEDate('02/12/2026, 9:45:00 PM');
+    assert.ok(decDate);
+    assert.equal(decDate!.toISOString(), '2026-12-02T18:45:00.000Z');
+
+    // Date-only processingDate "20261202" must pass same-day purchaseStartedAt check
+    const dateOnly = parseCBEDate('20261202');
+    assert.ok(dateOnly);
+    assert.equal(dateOnly!.toISOString(), '2026-12-02T00:00:00.000Z');
+
+    // 2. Full CBE SMS with mbreciept link + feedback link extracts exact v2 token
+    const sms =
+      'Dear Yordanos Lulu Kibret You have successfully transferred ETB 200.00 from account 1**0763 to account 1**9374 (Bereket Terefe Ayele). Service charge of ETB 0.50 and VAT(15%) of ETB 0.08 and Disaster Recovery(5%) of 0.03 with total of ETB 200.61. Your current balance is ETB 170,390.11. Thanks for Banking with CBE. https://mbreciept.cbe.com.et/v2-hfHCxOnPNN6XWCksWwlW  for feedback: https://forms.gle/kGNGQpG3mQCCk3iD6';
+    const parsed = extractBillingProof(sms, 'CBE');
+    assert.equal(parsed.ok, true);
+    if (parsed.ok) {
+      assert.equal(parsed.provider, 'CBE');
+      assert.equal(parsed.txnReference, 'v2-hfHCxOnPNN6XWCksWwlW');
+    }
+
+    // 3. Reopening checkout reuses existing OPEN intent (keeps original createdAt)
+    const orgId = 'org-reuse-intent';
+    const userId = 'usr-reuse-intent';
+    const t0 = new Date('2026-12-02T18:30:00.000Z');
+    const firstIntent = await createPurchaseIntent({
+      organizationId: orgId,
+      userId,
+      kind: 'SUBSCRIPTION',
+      targetCode: 'LITE',
+      billingCycleMonths: 1,
+      now: t0,
+    });
+    assert.equal(firstIntent.ok, true);
+    const secondIntent = await createPurchaseIntent({
+      organizationId: orgId,
+      userId,
+      kind: 'SUBSCRIPTION',
+      targetCode: 'LITE',
+      billingCycleMonths: 1,
+      now: new Date(t0.getTime() + 20 * 60_000),
+    });
+    assert.equal(secondIntent.ok, true);
+    if (firstIntent.ok && secondIntent.ok) {
+      assert.equal(secondIntent.intent.id, firstIntent.intent.id);
+    }
+
+    // 4. Even if user previously hit 5 failed attempts AND their payment row was REJECTED,
+    // retrying that existing reference completes verification automatically.
+    for (let i = 1; i <= 5; i++) {
+      await verifyAndApplyBillingPayment({
+        organizationId: orgId,
+        userId,
+        kind: 'SUBSCRIPTION',
+        targetCode: 'LITE',
+        billingCycleMonths: 1,
+        provider: 'CBE',
+        proofText: `FT26LOCKED0${i}`,
+        now: new Date(t0.getTime() + i * 1000),
+        verifierFn: async () => ({ status: 'INVALID_RECEIPT', amountExtracted: 0 }),
+      });
+    }
+
+    await db.txClient.billingPayment.create({
+      data: {
+        organizationId: orgId,
+        userId,
+        kind: 'SUBSCRIPTION',
+        targetCode: 'LITE',
+        billingCycleMonths: 1,
+        amountEtb: 0,
+        requiredAmountEtb: 150,
+        provider: 'CBE',
+        txnReference: 'V2-HFHCXONPNN6XWCKSWWLW',
+        receiverAccount: '1********3221',
+        status: 'REJECTED',
+        verificationResult: 'PAYMENT_BEFORE_PURCHASE',
+      },
+    });
+
+    const recovered = await verifyAndApplyBillingPayment({
+      organizationId: orgId,
+      userId,
+      kind: 'SUBSCRIPTION',
+      targetCode: 'LITE',
+      billingCycleMonths: 1,
+      provider: 'CBE',
+      proofText: sms,
+      purchaseIntentId: firstIntent.ok ? firstIntent.intent.id : undefined,
+      now: new Date('2026-12-02T19:28:00.000Z'),
+      verifierFn: async ({ txnReference }) => ({
+        status: 'VERIFIED',
+        amountExtracted: 200,
+        receiverAccount: '1**3221',
+        date: dateOnly, // 2026-12-02T00:00:00.000Z same-day midnight processingDate
+        reference: txnReference,
+      }),
+    });
+
+    assert.equal(recovered.ok, true);
+    assert.equal(recovered.statusCode, 200);
+    assert.equal(recovered.balance?.planCode, 'LITE');
   });
 });

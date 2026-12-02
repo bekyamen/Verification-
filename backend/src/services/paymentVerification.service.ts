@@ -405,20 +405,39 @@ export async function createPurchaseIntent(input: CreatePurchaseIntentInput) {
   }
 
   const normalizedKind = normalizeKind(input.kind);
-  const intent = await prisma.purchaseIntent.create({
-    data: {
-      organizationId: input.organizationId,
-      userId: input.userId,
-      kind: normalizedKind,
-      targetCode: input.targetCode,
-      billingCycleMonths: resolved.cycleMonths,
-      requiredAmountEtb: resolved.requiredAmountEtb,
-      paidAmountEtb: 0,
-      status: 'OPEN',
-      createdAt: now,
-      updatedAt: now,
-    },
-  });
+  const intentReuseWindowStart = new Date(now.getTime() - getPaymentMaxAgeHours() * 60 * 60 * 1000);
+  const existingOpenIntent =
+    typeof (prisma.purchaseIntent as any).findFirst === 'function'
+      ? await (prisma.purchaseIntent as any).findFirst({
+          where: {
+            organizationId: input.organizationId,
+            userId: input.userId,
+            kind: normalizedKind,
+            targetCode: input.targetCode,
+            billingCycleMonths: resolved.cycleMonths,
+            status: { in: ['OPEN', 'UNDERPAID'] },
+            createdAt: { gte: intentReuseWindowStart },
+          },
+          orderBy: { createdAt: 'asc' },
+        })
+      : null;
+
+  const intent =
+    existingOpenIntent ??
+    (await prisma.purchaseIntent.create({
+      data: {
+        organizationId: input.organizationId,
+        userId: input.userId,
+        kind: normalizedKind,
+        targetCode: input.targetCode,
+        billingCycleMonths: resolved.cycleMonths,
+        requiredAmountEtb: resolved.requiredAmountEtb,
+        paidAmountEtb: 0,
+        status: 'OPEN',
+        createdAt: now,
+        updatedAt: now,
+      },
+    }));
 
   return {
     ok: true as const,
@@ -520,15 +539,29 @@ function evaluateProviderResult(params: {
     };
   }
 
-  // Allow 60 seconds clock skew tolerance between user action and provider timestamp
-  if (purchaseStartedAt && txDate.getTime() < purchaseStartedAt.getTime() - 60_000) {
-    return {
-      ok: false,
-      code: 'PAYMENT_BEFORE_PURCHASE',
-      message:
-        'This transaction occurred before you started this purchase. Please submit a payment made after selecting the package.',
-      rawSanitized,
-    };
+  // Allow 60 seconds clock skew tolerance between user action and provider timestamp.
+  // If provider only gave a date-only midnight value (e.g. processingDate YYYYMMDD -> 00:00:00Z),
+  // compare calendar date in Ethiopia time (UTC+3) instead of failing same-day checkouts.
+  if (purchaseStartedAt) {
+    const isUtcMidnight =
+      txDate.getUTCHours() === 0 &&
+      txDate.getUTCMinutes() === 0 &&
+      txDate.getUTCSeconds() === 0 &&
+      txDate.getUTCMilliseconds() === 0;
+    const isBefore = isUtcMidnight
+      ? txDate.toISOString().slice(0, 10) <
+        new Date(purchaseStartedAt.getTime() + 3 * 60 * 60 * 1000).toISOString().slice(0, 10)
+      : txDate.getTime() < purchaseStartedAt.getTime() - 60_000;
+
+    if (isBefore) {
+      return {
+        ok: false,
+        code: 'PAYMENT_BEFORE_PURCHASE',
+        message:
+          'This transaction occurred before you started this purchase. Please submit a payment made after selecting the package.',
+        rawSanitized,
+      };
+    }
   }
 
   const paidEtb = Math.floor(Number(verification.amountExtracted || 0));
@@ -630,47 +663,11 @@ async function _verifyAndApplyBillingPaymentImpl(
     requiredAmountEtb = resolved.requiredAmountEtb;
   }
 
-  // 2. Attempt rate limit (5 failed submissions per hour per user)
-  const maxFailedAttempts = getMaxFailedPaymentAttemptsPerHour();
-  const recentFailedAttempts =
-    typeof (prisma.auditLog as any).count === 'function'
-      ? await prisma.auditLog.count({
-          where: {
-            targetUserId: input.userId,
-            action: 'PAYMENT_FAILED_ATTEMPT',
-            createdAt: { gte: oneHourAgo },
-          },
-        })
-      : 0;
-
-  if (recentFailedAttempts >= maxFailedAttempts) {
-    await notifyAdminsSuspiciousPayment({
-      type: 'RATE_LIMIT_EXCEEDED',
-      userId: input.userId,
-      organizationId: input.organizationId,
-      provider: input.provider,
-      details: `User reached ${recentFailedAttempts} failed payment submissions within 1 hour; blocked for admin review.`,
-    });
-    return {
-      ok: false,
-      statusCode: 429,
-      code: 'PAYMENT_ATTEMPT_LIMIT_REACHED',
-      message: `Too many failed payment attempts (${maxFailedAttempts} in 1 hour). Please contact an admin for review.`,
-    };
-  }
-
-  // 3. Parse proof (transaction reference OR pasted SMS) with wrong-provider fallback
+  // 2. Parse proof (transaction reference OR pasted SMS) with wrong-provider fallback
+  // Note: format/parse typos do not burn the 5/hour verification attempt quota.
   const rawProof = (input.proofText ?? input.txnReference ?? '').trim();
   const extracted = extractBillingProof(rawProof, input.provider);
   if (!extracted.ok) {
-    await recordFailedAttempt({
-      organizationId: input.organizationId,
-      userId: input.userId,
-      provider: input.provider,
-      reason: extracted.reason,
-      code: 'INVALID_PROOF_FORMAT',
-      now,
-    });
     return { ok: false, statusCode: 400, code: 'INVALID_PROOF_FORMAT', message: extracted.reason };
   }
 
@@ -685,7 +682,7 @@ async function _verifyAndApplyBillingPaymentImpl(
     };
   }
 
-  // 4. Duplicate reference pre-check (one claim per provider+txnReference globally)
+  // 3. Duplicate reference lookup (one claim per provider+txnReference globally)
   let existing = await prisma.billingPayment.findUnique({
     where: { provider_txnReference: { provider: effectiveProvider, txnReference: cleanRef } },
   });
@@ -701,6 +698,43 @@ async function _verifyAndApplyBillingPaymentImpl(
         txnReference: { equals: cleanRef, mode: 'insensitive' },
       },
     });
+  }
+
+  const isSameUserRetryableExisting = Boolean(
+    existing &&
+      existing.userId === input.userId &&
+      existing.organizationId === input.organizationId &&
+      (existing.status === 'PENDING' || existing.status === 'ESCALATED' || existing.status === 'REJECTED')
+  );
+
+  // 4. Attempt rate limit (5 failed submissions per hour per user for new attempts;
+  // allow finishing an already-submitted PENDING/ESCALATED/REJECTED payment for the same user)
+  const maxFailedAttempts = getMaxFailedPaymentAttemptsPerHour();
+  const recentFailedAttempts =
+    typeof (prisma.auditLog as any).count === 'function'
+      ? await prisma.auditLog.count({
+          where: {
+            targetUserId: input.userId,
+            action: 'PAYMENT_FAILED_ATTEMPT',
+            createdAt: { gte: oneHourAgo },
+          },
+        })
+      : 0;
+
+  if (!isSameUserRetryableExisting && recentFailedAttempts >= maxFailedAttempts) {
+    await notifyAdminsSuspiciousPayment({
+      type: 'RATE_LIMIT_EXCEEDED',
+      userId: input.userId,
+      organizationId: input.organizationId,
+      provider: input.provider,
+      details: `User reached ${recentFailedAttempts} failed payment submissions within 1 hour; blocked for admin review.`,
+    });
+    return {
+      ok: false,
+      statusCode: 429,
+      code: 'PAYMENT_ATTEMPT_LIMIT_REACHED',
+      message: `Too many failed payment attempts (${maxFailedAttempts} in 1 hour). Please contact an admin for review.`,
+    };
   }
 
   let retryingPaymentId: string | null = null;
@@ -745,8 +779,8 @@ async function _verifyAndApplyBillingPaymentImpl(
       };
     }
 
-    if (existing.status === 'PENDING' || existing.status === 'ESCALATED') {
-      // Allow immediate automatic re-verification against the bank/provider instead of forcing admin approval.
+    if (existing.status === 'PENDING' || existing.status === 'ESCALATED' || existing.status === 'REJECTED') {
+      // Allow immediate automatic re-verification against the bank/provider instead of locking or forcing admin approval.
       retryingPaymentId = existing.id;
     } else {
       await recordFailedAttempt({
@@ -862,14 +896,16 @@ async function _verifyAndApplyBillingPaymentImpl(
   });
 
   if (!evaluation.ok) {
-    await recordFailedAttempt({
-      organizationId: input.organizationId,
-      userId: input.userId,
-      provider: effectiveProvider,
-      reason: evaluation.message,
-      code: evaluation.code,
-      now,
-    });
+    if (!retryingPaymentId) {
+      await recordFailedAttempt({
+        organizationId: input.organizationId,
+        userId: input.userId,
+        provider: effectiveProvider,
+        reason: evaluation.message,
+        code: evaluation.code,
+        now,
+      });
+    }
     if (evaluation.isReceiverMismatch) {
       await prisma.auditLog.create({
         data: {
