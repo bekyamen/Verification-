@@ -13,6 +13,64 @@ import {
 } from './quota.service';
 import { buildQuotaExceededApiMessage } from '../telegram/billingMessages';
 
+async function recordAwashDuplicateClaim(params: {
+  existingClaim: any;
+  organizationId?: string | null;
+  branchId: string;
+  userId: string;
+  tokenHash?: string;
+}): Promise<any> {
+  const { existingClaim, organizationId, branchId, userId, tokenHash } = params;
+  try {
+    if (existingClaim?.id && (prisma as any).providerReceiptClaim?.update) {
+      await (prisma as any).providerReceiptClaim.update({
+        where: { id: existingClaim.id },
+        data: {
+          flaggedDuplicateAttempts: { increment: 1 },
+          lastFlaggedAt: new Date(),
+        },
+      });
+    }
+    if ((prisma as any).auditLog?.create) {
+      await prisma.auditLog.create({
+        data: {
+          actorUserId: userId,
+          actorRole: 'USER',
+          action: 'AWASH_DUPLICATE_RECEIPT_FLAGGED',
+          targetOrganizationId: organizationId || existingClaim?.organizationId || null,
+          targetUserId: userId,
+          metadata: {
+            provider: 'AWASH',
+            transactionId: existingClaim?.transactionId,
+            attemptedTokenHashPrefix: tokenHash ? tokenHash.slice(0, 16) : null,
+            firstOrganizationId: existingClaim?.organizationId,
+            firstClaimedAt: existingClaim?.createdAt,
+            attemptBranchId: branchId,
+          },
+        },
+      });
+    }
+  } catch {
+    // Non-blocking audit/flag increment
+  }
+
+  const dupAmt = Number(existingClaim?.amount ?? 0);
+  return {
+    status: 'FLAGGED_DUPLICATE',
+    awashResult: 'DUPLICATE',
+    code: 'DUPLICATE',
+    provider: 'AWASH',
+    txnReference: existingClaim?.transactionId,
+    amount: dupAmt,
+    receivingAccount: existingClaim?.maskedReceiver || null,
+    receiverName: existingClaim?.receiverName || null,
+    payerName: existingClaim?.senderName || null,
+    transactionDate: existingClaim?.transactionDate || existingClaim?.createdAt || null,
+    verifiedAt: existingClaim?.createdAt || new Date(),
+    message: `Duplicate Awash receipt: Transaction ID ${existingClaim?.transactionId || ''} was already claimed and has been flagged for admin review.`,
+  };
+}
+
 export const processVerification = async (options: VerificationRequest): Promise<{
   status: number;
   result: any;
@@ -202,12 +260,13 @@ export const processVerification = async (options: VerificationRequest): Promise
       };
     }
 
-    if (['CBE', 'TELEBIRR'].includes(provider) && registeredAccounts.length === 0) {
+    if (['CBE', 'TELEBIRR', 'AWASH'].includes(provider) && registeredAccounts.length === 0) {
       return {
         status: 422,
         result: {
           status: 'ACCOUNT_NOT_REGISTERED',
           code: 'ACCOUNT_NOT_REGISTERED',
+          ...(provider === 'AWASH' ? { awashResult: 'MISMATCH', mismatchReason: 'NO_REGISTERED_ACCOUNT' } : {}),
           message: `Payment at ${provider} is not registered to your company. If this account is yours, add it in Accounts so future receipts can verify.`,
           provider,
           txnReference
@@ -217,29 +276,50 @@ export const processVerification = async (options: VerificationRequest): Promise
     }
 
     // Reserve 1 verification credit atomically BEFORE calling upstream bank API
-    if (!options.skipQuota && branchId) {
-      const orgId = options.organizationId || (await getOrganizationIdForBranch(branchId));
-      if (orgId) {
-        const reservation = await reserveVerificationCredit({
+    const orgId = options.organizationId || (branchId ? await getOrganizationIdForBranch(branchId) : null);
+    if (!options.skipQuota && branchId && orgId) {
+      const reservation = await reserveVerificationCredit({
+        organizationId: orgId,
+        userId: cashierId,
+        telegramUserId: options.telegramUserId ?? null,
+        idempotencyKey: options.idempotencyKey ?? null,
+      });
+      if (!reservation.allowed) {
+        return {
+          status: 402,
+          result: {
+            status: 'QUOTA_EXCEEDED',
+            code: 'QUOTA_EXCEEDED',
+            message: buildQuotaExceededApiMessage(reservation.balance),
+            balance: reservation.balance,
+            resetAt: reservation.balance.monthlyResetAt,
+          },
+          timings: { dbMs: dbLookupMs, bankMs: 0 },
+        };
+      }
+      reservationId = reservation.reservationId;
+    }
+
+    // Awash pre-flight tokenHash duplicate check BEFORE making any network call
+    if (provider === 'AWASH' && options.tokenHash && (prisma as any).providerReceiptClaim?.findUnique) {
+      const existingByToken = await (prisma as any).providerReceiptClaim.findUnique({
+        where: { tokenHash: options.tokenHash },
+      });
+      if (existingByToken) {
+        const dupPayload = await recordAwashDuplicateClaim({
+          existingClaim: existingByToken,
           organizationId: orgId,
+          branchId,
           userId: cashierId,
-          telegramUserId: options.telegramUserId ?? null,
-          idempotencyKey: options.idempotencyKey ?? null,
+          tokenHash: options.tokenHash,
         });
-        if (!reservation.allowed) {
-          return {
-            status: 402,
-            result: {
-              status: 'QUOTA_EXCEEDED',
-              code: 'QUOTA_EXCEEDED',
-              message: buildQuotaExceededApiMessage(reservation.balance),
-              balance: reservation.balance,
-              resetAt: reservation.balance.monthlyResetAt,
-            },
-            timings: { dbMs: dbLookupMs, bankMs: 0 },
-          };
-        }
-        reservationId = reservation.reservationId;
+        await commitVerificationCredit(reservationId, {
+          verificationRecordId: existingByToken.verificationRecordId ?? null,
+          provider: 'AWASH',
+          txnReference: existingByToken.transactionId,
+          verificationResult: 'FLAGGED_DUPLICATE',
+        });
+        return { status: 409, result: dupPayload, timings: { dbMs: dbLookupMs, bankMs: 0 } };
       }
     }
 
@@ -276,12 +356,100 @@ export const processVerification = async (options: VerificationRequest): Promise
       };
     }
 
+    // Handle non-deductible outcomes cleanly (UNVERIFIABLE, PROVIDER_ERROR, NEEDS_REVIEW)
+    if (providerResult.skipCreditDeduction) {
+      await releaseVerificationCredit(
+        reservationId,
+        providerResult.awashResult || providerResult.code || providerResult.status
+      );
+
+      if (providerResult.awashResult === 'NEEDS_REVIEW' || providerResult.status === 'NEEDS_REVIEW') {
+        return {
+          status: 202,
+          result: {
+            status: 'NEEDS_REVIEW',
+            awashResult: 'NEEDS_REVIEW',
+            code: providerResult.code || 'RECEIVER_NAME_MISMATCH',
+            mismatchReason: providerResult.mismatchReason,
+            message: providerResult.message,
+            provider,
+            txnReference: providerResult.reference ?? txnReference,
+            amount: providerResult.amountExtracted,
+            receivingAccount: providerResult.receiverAccount || null,
+            receiverName: providerResult.receiverName || null,
+            payerName: providerResult.payerName || null,
+            senderAccount: providerResult.senderAccount || null,
+            transactionDate: providerResult.date || null,
+            transactionType: providerResult.transactionType || null,
+          },
+          timings: { dbMs: dbLookupMs, bankMs },
+        };
+      }
+
+      if (providerResult.status === 'FAILED_UPSTREAM' || providerResult.awashResult === 'PROVIDER_ERROR') {
+        return {
+          status: 502,
+          result: {
+            status: 'FAILED_UPSTREAM',
+            awashResult: providerResult.awashResult || 'PROVIDER_ERROR',
+            code: providerResult.code || 'PROVIDER_ERROR',
+            message: providerResult.message || 'Upstream bank API error. Please retry.',
+            provider,
+            txnReference: providerResult.reference ?? txnReference,
+          },
+          timings: { dbMs: dbLookupMs, bankMs },
+        };
+      }
+
+      return {
+        status: 422,
+        result: {
+          status: 'INVALID_RECEIPT',
+          awashResult: providerResult.awashResult || 'UNVERIFIABLE',
+          code: providerResult.code || 'UNVERIFIABLE',
+          message: providerResult.message || 'Receipt could not be parsed or verified.',
+          provider,
+          txnReference: providerResult.reference ?? txnReference,
+        },
+        timings: { dbMs: dbLookupMs, bankMs },
+      };
+    }
+
     const canonicalRef = providerResult.reference ?? txnReference;
     let finalStatus = providerResult.status;
     const finalAmount = providerResult.amountExtracted;
+
+    // For Awash, Check 6: global duplicate check by (provider, transactionId) or tokenHash
+    const claimTokenHash = providerResult.tokenHash || options.tokenHash;
+    if (provider === 'AWASH' && (prisma as any).providerReceiptClaim) {
+      const existingClaim = await (prisma as any).providerReceiptClaim.findFirst({
+        where: {
+          OR: [
+            { provider: 'AWASH', transactionId: canonicalRef },
+            ...(claimTokenHash ? [{ tokenHash: claimTokenHash }] : []),
+          ],
+        },
+      });
+      if (existingClaim) {
+        const dupPayload = await recordAwashDuplicateClaim({
+          existingClaim,
+          organizationId: orgId,
+          branchId,
+          userId: cashierId,
+          tokenHash: claimTokenHash,
+        });
+        await commitVerificationCredit(reservationId, {
+          verificationRecordId: existingClaim.verificationRecordId ?? null,
+          provider: 'AWASH',
+          txnReference: canonicalRef,
+          verificationResult: 'FLAGGED_DUPLICATE',
+        });
+        return { status: 409, result: dupPayload, timings: { dbMs: dbLookupMs, bankMs } };
+      }
+    }
     
     if (finalStatus === 'VERIFIED' && expectedAmount) {
-      if (Math.abs(finalAmount - expectedAmount) > 0.01) {
+      if (provider !== 'AWASH' && Math.abs(finalAmount - expectedAmount) > 0.01) {
         finalStatus = 'AMOUNT_MISMATCH';
       }
     }
@@ -354,7 +522,9 @@ export const processVerification = async (options: VerificationRequest): Promise
     const isSuccessful = finalStatus === 'VERIFIED';
 
     const storedReceiptImageUrl = isSuccessful ? receiptImageUrl : null;
-    const storedReceiptUrl = isSuccessful ? receiptUrl : null;
+    // Never store Awash receipt link/token or raw HTML in DB
+    const storedReceiptUrl = provider === 'AWASH' ? null : isSuccessful ? receiptUrl : null;
+    const storedRawText = provider === 'AWASH' ? null : rawText || null;
     const storedAmount = isSuccessful ? finalAmount : 0;
     const now = new Date();
     const matchedReceiver = providerResult.receiverAccount || expectedReceiverAccount || null;
@@ -372,6 +542,7 @@ export const processVerification = async (options: VerificationRequest): Promise
 
     const tTx0 = Date.now();
 
+    let awashDupRace: any = null;
     const result = await prisma.$transaction(async (tx) => {
       // Query inside transaction to prevent double-counting when racing with PayProof
       const livePrior = await tx.verificationRecord.findUnique({
@@ -386,12 +557,18 @@ export const processVerification = async (options: VerificationRequest): Promise
           amount: new Prisma.Decimal(storedAmount),
           expectedAmount: expectedAmount ? new Prisma.Decimal(expectedAmount) : null,
           receivingAccount: matchedReceiver,
+          senderAccount: providerResult.senderAccount || senderAccount || null,
+          senderName: providerResult.payerName || null,
+          receiverName: resolvedReceiverName || null,
+          tokenHash: claimTokenHash || null,
+          resultCode: providerResult.awashResult || providerResult.code || finalStatus,
+          mismatchReason: providerResult.mismatchReason || null,
           payerPhone,
           payerName: providerResult.payerName || null,
           receiptUrl: storedReceiptUrl,
           receiptImageUrl: storedReceiptImageUrl,
           status: dbStatus as any,
-          rawScannedText: rawText || null,
+          rawScannedText: storedRawText,
           ...(isSuccessful ? { verifiedAt: now } : {})
         },
         create: {
@@ -402,15 +579,56 @@ export const processVerification = async (options: VerificationRequest): Promise
           amount: new Prisma.Decimal(storedAmount),
           expectedAmount: expectedAmount ? new Prisma.Decimal(expectedAmount) : null,
           receivingAccount: matchedReceiver,
+          senderAccount: providerResult.senderAccount || senderAccount || null,
+          senderName: providerResult.payerName || null,
+          receiverName: resolvedReceiverName || null,
+          tokenHash: claimTokenHash || null,
+          resultCode: providerResult.awashResult || providerResult.code || finalStatus,
+          mismatchReason: providerResult.mismatchReason || null,
           payerPhone,
           payerName: providerResult.payerName || null,
           receiptUrl: storedReceiptUrl,
           receiptImageUrl: storedReceiptImageUrl,
           status: dbStatus as any,
-          rawScannedText: rawText || null,
+          rawScannedText: storedRawText,
           ...(isSuccessful ? { verifiedAt: now } : {})
         }
       });
+
+      // Atomic Awash global claim lock (unique provider+transactionId and unique tokenHash)
+      if (provider === 'AWASH' && isSuccessful && (tx as any).providerReceiptClaim && claimTokenHash) {
+        try {
+          await (tx as any).providerReceiptClaim.create({
+            data: {
+              provider: 'AWASH',
+              transactionId: canonicalRef,
+              tokenHash: claimTokenHash,
+              organizationId: orgId || branchId,
+              branchId,
+              claimedByUserId: cashierId,
+              verificationRecordId: record.id,
+              amount: new Prisma.Decimal(finalAmount),
+              maskedReceiver: matchedReceiver,
+              receiverName: resolvedReceiverName || null,
+              senderName: providerResult.payerName || null,
+              transactionDate: providerResult.date || now,
+            },
+          });
+        } catch (claimErr: any) {
+          if (claimErr?.code === 'P2002') {
+            awashDupRace = await (tx as any).providerReceiptClaim.findFirst({
+              where: {
+                OR: [
+                  { provider: 'AWASH', transactionId: canonicalRef },
+                  { tokenHash: claimTokenHash },
+                ],
+              },
+            });
+            return record;
+          }
+          throw claimErr;
+        }
+      }
 
       // Update daily ledger only for genuinely new VERIFIED transactions
       if (finalStatus === 'VERIFIED' && !wasAlreadyVerified) {
@@ -449,6 +667,15 @@ export const processVerification = async (options: VerificationRequest): Promise
         }
       }
 
+      if (providerResult.awashResult) (record as any).awashResult = providerResult.awashResult;
+      if (providerResult.code) (record as any).code = providerResult.code;
+      if (providerResult.mismatchReason) (record as any).mismatchReason = providerResult.mismatchReason;
+      if (providerResult.shortfall !== undefined) (record as any).shortfall = providerResult.shortfall;
+      if (providerResult.date) (record as any).transactionDate = providerResult.date;
+      if (providerResult.senderAccount) (record as any).senderAccount = providerResult.senderAccount;
+      if (providerResult.transactionType) (record as any).transactionType = providerResult.transactionType;
+      if (providerResult.reason) (record as any).reason = providerResult.reason;
+
       if (resolvedReceiverName) {
         (record as any).receiverName = resolvedReceiverName;
         (record as any).receiverParty = resolvedReceiverName;
@@ -459,6 +686,23 @@ export const processVerification = async (options: VerificationRequest): Promise
     });
 
     const totalDbMs = dbLookupMs + (Date.now() - tTx0);
+
+    if (awashDupRace) {
+      const dupPayload = await recordAwashDuplicateClaim({
+        existingClaim: awashDupRace,
+        organizationId: orgId,
+        branchId,
+        userId: cashierId,
+        tokenHash: claimTokenHash,
+      });
+      await commitVerificationCredit(reservationId, {
+        verificationRecordId: awashDupRace.verificationRecordId ?? null,
+        provider: 'AWASH',
+        txnReference: canonicalRef,
+        verificationResult: 'FLAGGED_DUPLICATE',
+      });
+      return { status: 409, result: dupPayload, timings: { dbMs: totalDbMs, bankMs } };
+    }
 
     // Commit the reserved credit now that verification completed with a valid result
     await commitVerificationCredit(reservationId, {

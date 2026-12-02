@@ -60,6 +60,7 @@ export interface VerificationRequest extends NormalizedPayload {
   skipQuota?: boolean;
   idempotencyKey?: string;
   telegramUserId?: bigint | null;
+  tokenHash?: string;
   expectedAmount?: number;
   rawText?: string;
   receiptUrl?: string;
@@ -70,16 +71,27 @@ export interface VerificationRequest extends NormalizedPayload {
 }
 
 export interface ProviderVerificationResult {
-  status: 'VERIFIED' | 'FAILED_UPSTREAM' | 'INVALID_RECEIPT' | 'AMOUNT_MISMATCH' | 'NEEDS_SUFFIX' | 'NEEDS_INPUT' | 'ACCOUNT_NOT_REGISTERED' | 'WRONG_RECEIVER' | 'FLAGGED_DUPLICATE';
+  status: 'VERIFIED' | 'FAILED_UPSTREAM' | 'INVALID_RECEIPT' | 'AMOUNT_MISMATCH' | 'NEEDS_SUFFIX' | 'NEEDS_INPUT' | 'ACCOUNT_NOT_REGISTERED' | 'WRONG_RECEIVER' | 'FLAGGED_DUPLICATE' | 'NEEDS_REVIEW';
   amountExtracted: number;
   payerName?: string;
   message?: string;
   code?: string;
   receiverAccount?: string;
   receiverName?: string;
+  senderAccount?: string;
   date?: Date;
   reference?: string;
   transactionStatus?: string;
+  awashResult?: 'VERIFIED' | 'MISMATCH' | 'UNDERPAID' | 'NEEDS_REVIEW' | 'DUPLICATE' | 'UNVERIFIABLE' | 'PROVIDER_ERROR';
+  mismatchReason?: string;
+  shortfall?: number;
+  transactionType?: string;
+  charge?: string;
+  vat?: string;
+  edrrfContribution?: string;
+  reason?: string;
+  tokenHash?: string;
+  skipCreditDeduction?: boolean;
 }
 
 export interface ProviderVerifier {
@@ -87,6 +99,7 @@ export interface ProviderVerifier {
 }
 
 import { CbeVerifier } from './cbeVerifier';
+import { AwashVerifier as RealAwashVerifier } from './awashVerifier';
 
 // 3. Dashen
 export class DashenVerifier implements ProviderVerifier {
@@ -194,13 +207,13 @@ export class SiinqeeVerifier implements ProviderVerifier {
   }
 }
 
-// Universal Registry — only CBE and Telebirr have active verifiers.
-// All other providers are set to null; the service will return INVALID_RECEIPT for them.
+// Universal Registry — active verifiers: CBE, TELEBIRR, AWASH (beta).
+// Other providers remain null; the service returns INVALID_RECEIPT for them.
 export const verifierRegistry: Record<Provider, ProviderVerifier | null> = {
   CBE: new CbeVerifier(),
   TELEBIRR: new TelebirrVerifier(),
   DASHEN: null,
-  AWASH: null,
+  AWASH: new RealAwashVerifier(),
   BOA: null,
   ZEMEN: null,
   CBE_BIRR: null,

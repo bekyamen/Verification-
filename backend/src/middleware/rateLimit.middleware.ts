@@ -130,8 +130,52 @@ export const billingRateLimit = createRateLimiter({
   keyPrefix: 'billing',
 });
 
-export const verifyRateLimit = createRateLimiter({
+const verifyUserLimiter = createRateLimiter({
   windowMs: 60_000,
   max: 60,
-  keyPrefix: 'verify',
+  keyPrefix: 'verify_user',
 });
+
+export function createOrgRateLimiter(opts: { windowMs: number; max: number; keyPrefix: string }) {
+  const hits = new Map<string, { count: number; resetAt: number }>();
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const now = Date.now();
+    const orgId = (req as any).user?.organizationId;
+    if (!orgId) {
+      next();
+      return;
+    }
+    const key = `${opts.keyPrefix}:${orgId}`;
+    const entry = hits.get(key);
+    if (!entry || now >= entry.resetAt) {
+      hits.set(key, { count: 1, resetAt: now + opts.windowMs });
+      next();
+      return;
+    }
+
+    entry.count += 1;
+    if (entry.count > opts.max) {
+      const retrySecs = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retrySecs));
+      res.status(429).json({
+        error: `Business verification rate limit exceeded. Please wait ${retrySecs} second(s) and try again.`,
+      });
+      return;
+    }
+
+    next();
+  };
+}
+
+const verifyOrgLimiter = createOrgRateLimiter({
+  windowMs: 60_000,
+  max: 180,
+  keyPrefix: 'verify_org',
+});
+
+export const verifyRateLimit = (req: Request, res: Response, next: NextFunction): void => {
+  verifyUserLimiter(req, res, () => {
+    verifyOrgLimiter(req, res, next);
+  });
+};

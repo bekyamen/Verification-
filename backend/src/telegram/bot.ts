@@ -308,6 +308,8 @@ async function verifyText(
     telegramUserId,
     provider:         normalized.provider as any,
     txnReference:     normalized.txnReference ?? '',
+    receiptUrl:       normalized.receiptUrl,
+    tokenHash:        normalized.tokenHash,
     amount:           rawAmount ?? normalized.amount ?? undefined,
     expectedAmount,
     payerPhone:       normalized.payerPhone,
@@ -315,7 +317,7 @@ async function verifyText(
     receivingAccount: normalized.receivingAccount,
     senderAccount:    normalized.senderAccount,
     printedDate:      normalized.printedDate,
-    rawText:          text,
+    rawText:          normalized.provider === 'AWASH' ? undefined : text,
   });
 }
 
@@ -346,8 +348,9 @@ export function createBot(): Bot {
         `You are ready to verify receipts\\! Send me:\n` +
         `📸 A *photo* of a CBE or Telebirr receipt\n` +
         `📄 A *PDF* document\n` +
-        `🔗 A *receipt link* or *transaction reference*\n` +
+        `🔗 A *CBE, Telebirr, or Awash \\(beta\\) receipt link* or *transaction reference*\n` +
         `⌨️ Or use /manual for manual verification\\.\n\n` +
+        `ደረሰኞችን ለማረጋገጥ ፎቶ፣ PDF ወይም የCBE / Telebirr / Awash \\(beta\\) ሊንክ ይላኩ።\n\n` +
         (userCtx.isAdmin
           ? `*Admin commands:*\n📋 /accounts — List receiving accounts\n➕ /addaccount — Register new receiving account\n\n`
           : '') +
@@ -389,9 +392,10 @@ export function createBot(): Bot {
       `Examples:\n` +
       `\`/manual CBE FT26300XXXXXX\`\n` +
       `\`/manual CBE FT26300XXXXXX 1500\`\n` +
-      `\`/manual TELEBIRR SB9876543210 500\`\n\n` +
+      `\`/manual TELEBIRR SB9876543210 500\`\n` +
+      `\`/manual AWASH https://awashpay.awashbank.com:8225/-2KG6ZBSP3M-5J17WH 100000\`\n\n` +
       `*Supported providers:*\n` +
-      `\`CBE · TELEBIRR · DASHEN · AWASH · BOA · ZEMEN · CBE\\_BIRR · MPESA · SIINQEE\``,
+      `\`CBE · TELEBIRR · AWASH \\(beta\\) · DASHEN · BOA · ZEMEN · CBE\\_BIRR · MPESA · SIINQEE\``,
       { parse_mode: 'MarkdownV2', reply_markup: keyboard }
     );
   });
@@ -458,7 +462,7 @@ export function createBot(): Bot {
       if (accounts.length === 0) {
         await ctx.reply(
           `📋 *No receiving accounts registered yet for ${escMd(userCtx.organizationName)}\\.*\n\n` +
-          `Use /addaccount to register your first CBE or Telebirr account\\.`,
+          `Use /addaccount to register your first CBE, Telebirr, or Awash \\(beta\\) account\\.`,
           { parse_mode: 'MarkdownV2' }
         );
         return;
@@ -515,7 +519,7 @@ export function createBot(): Bot {
       `Business: *${escMd(userCtx.organizationName)}*\n\n` +
       `Which bank/provider?\n\n` +
       `Reply with one of:\n` +
-      `\`CBE\` · \`TELEBIRR\` · \`BOA\` · \`AWASH\`\n\n` +
+      `\`CBE\` · \`TELEBIRR\` · \`AWASH\` \\(beta\\) · \`BOA\`\n\n` +
       `Or send /cancel to abort\\.`,
       { parse_mode: 'MarkdownV2' }
     );
@@ -565,7 +569,9 @@ export function createBot(): Bot {
     }
 
     const providerArg = args[0].toUpperCase();
-    const txnRef      = args[1].toUpperCase();
+    const rawRefArg = providerArg === 'AWASH' ? args[1] : args[1].toUpperCase();
+    const dissectedAwash = providerArg === 'AWASH' ? dissectPayload(rawRefArg) : null;
+    const txnRef = providerArg === 'AWASH' && dissectedAwash?.txnReference ? dissectedAwash.txnReference : rawRefArg;
     const amount      = args[2] ? parseFloat(args[2]) : undefined;
 
     if (!SUPPORTED_PROVIDERS.includes(providerArg as Provider)) {
@@ -589,7 +595,7 @@ export function createBot(): Bot {
     await ctx.reply('⏳ Verifying manual entry\\.\\.\\.', { parse_mode: 'MarkdownV2' });
 
     try {
-      logger.info(`[telegram] manual verify user=${userCtx.fullName} org=${userCtx.organizationName} provider=${providerArg} ref=${txnRef}`);
+      logger.info(`[telegram] manual verify user=${userCtx.fullName} org=${userCtx.organizationName} provider=${providerArg}`);
 
       const outcome = await processVerification({
         branchId:      userCtx.branchId,
@@ -598,9 +604,11 @@ export function createBot(): Bot {
         telegramUserId: userCtx.telegramId,
         provider:      providerArg as any,
         txnReference:  txnRef,
+        receiptUrl:    providerArg === 'AWASH' ? (dissectedAwash?.receiptUrl || rawRefArg) : undefined,
+        tokenHash:     dissectedAwash?.tokenHash,
         amount:        amount,
         expectedAmount: amount,
-        rawText:       'TELEGRAM_MANUAL_ENTRY',
+        rawText:       providerArg === 'AWASH' ? rawRefArg : 'TELEGRAM_MANUAL_ENTRY',
       });
 
       logger.info(`[telegram] manual result: ${formatStatusLine(outcome.result)}`);

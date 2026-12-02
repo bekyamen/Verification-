@@ -44,6 +44,7 @@ export const getOrganizationAccounts = async (req: AuthenticatedRequest, res: Re
     const grouped: Record<string, typeof accounts> = {
       CBE: [],
       TELEBIRR: [],
+      AWASH: [],
     };
 
     for (const acc of accounts) {

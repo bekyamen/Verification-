@@ -4,7 +4,7 @@ import { BankName } from '@prisma/client';
 export const registerAccountSchema = z.object({
   bankName: z.preprocess(
     (val) => (typeof val === 'string' ? val.trim().toUpperCase() : val),
-    z.nativeEnum(BankName, { message: "Bank must be CBE or TELEBIRR" })
+    z.nativeEnum(BankName, { message: "Bank must be CBE, TELEBIRR, or AWASH" })
   ),
   accountNumber: z.string().trim().min(5, "Account number is required"),
   accountHolderName: z.string().trim().min(2, "Account holder name must be at least 2 characters"),
@@ -17,6 +17,16 @@ export const registerAccountSchema = z.object({
         code: z.ZodIssueCode.custom,
         path: ['accountNumber'],
         message: 'CBE requires a 13-digit receiving account number (e.g. 1000123456789).',
+      });
+    }
+  }
+
+  if (data.bankName === 'AWASH') {
+    if (digits.length < 10 || digits.length > 16) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['accountNumber'],
+        message: 'Awash Bank requires a 10 to 16-digit receiving account number (e.g. 01320123456500).',
       });
     }
   }

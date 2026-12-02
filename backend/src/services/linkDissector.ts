@@ -1,5 +1,6 @@
 import { Provider } from '@prisma/client';
 import { parseReceiptLink } from './receiptLink';
+import { extractAndValidateAwashUrl } from './verifyAwash';
 
 export interface NormalizedPayload {
   provider: Provider;
@@ -10,14 +11,33 @@ export interface NormalizedPayload {
   amount?: number;
   printedDate?: Date;
   payerName?: string;
+  receiptUrl?: string;
+  tokenHash?: string;
 }
 
 
 export const dissectPayload = (input: string): NormalizedPayload => {
   const text = input.trim();
-  let normalized: Partial<NormalizedPayload> = {
+  const normalized: Partial<NormalizedPayload> = {
     provider: 'UNKNOWN'
   };
+
+  // 0. Look for Awash Bank receipt URL alone or embedded in surrounding text
+  const awashUrlCheck = extractAndValidateAwashUrl(text);
+  if (awashUrlCheck) {
+    if (!awashUrlCheck.ok) {
+      normalized.provider = 'AWASH';
+      normalized.txnReference = '';
+      return normalized as NormalizedPayload;
+    }
+    normalized.provider = 'AWASH';
+    normalized.txnReference = awashUrlCheck.token;
+    normalized.receiptUrl = awashUrlCheck.url;
+    normalized.tokenHash = awashUrlCheck.tokenHash;
+    if (!text.includes('\n') && /^https?:\/\/\S+$/i.test(text)) {
+      return normalized as NormalizedPayload;
+    }
+  }
 
   // 1. Look for CBE Token URL directly in text (from QR code or raw input)
   const embeddedTokenMatch = text.match(/https?:\/\/(?:mbreciept|mbreceipt)\.cbe\.com\.et\/([A-Za-z0-9-]+)/i);
@@ -37,7 +57,12 @@ export const dissectPayload = (input: string): NormalizedPayload => {
         return normalized as NormalizedPayload;
       }
 
-      if (parsed.provider === 'CBE') {
+      if (parsed.provider === 'AWASH') {
+        normalized.provider = 'AWASH';
+        normalized.txnReference = parsed.ref;
+        normalized.receiptUrl = parsed.url;
+        normalized.tokenHash = parsed.tokenHash;
+      } else if (parsed.provider === 'CBE') {
         normalized.provider = 'CBE';
         // The ref from receiptLink is the token/path or query value;
         // also check for an FT reference in the original URL params.
@@ -96,6 +121,11 @@ export const dissectPayload = (input: string): NormalizedPayload => {
      if (!isNaN(parsedAmount) && parsedAmount > 0) {
          normalized.amount = parsedAmount;
      }
+  }
+
+  // If a validated Awash URL was extracted above, return immediately so other bank keywords in surrounding text cannot override it
+  if (normalized.provider === 'AWASH' && normalized.receiptUrl && normalized.txnReference) {
+    return normalized as NormalizedPayload;
   }
 
   const accountPattern = /(?:Payer|Sender)[^\n]*?(?:Account\s*:?\s*[A-Z0-9*]*(\d{4}))/i;

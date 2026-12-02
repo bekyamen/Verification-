@@ -17,18 +17,18 @@ export const verifyUrlSchema = z.object({
     .url('Must be a valid URL')
     .refine(
       (u) => parseReceiptLink(u) !== null,
-      { message: 'URL must be a recognised CBE or Telebirr receipt link (HTTPS only).' }
+      { message: 'URL must be a recognised CBE, Telebirr, or Awash receipt link (HTTPS only).' }
     ),
   expectedAmount: z.number().positive().optional(),
 });
 
-// Manual verification is restricted to CBE and Telebirr only.
+// Supported manual/link verification providers: CBE, Telebirr, and Awash (beta).
 // Receiver account comes from the database; do not accept it from the client.
 export const verifyManualSchema = z.object({
-  provider: z.enum(['CBE', 'TELEBIRR'], {
-    error: 'Only CBE and Telebirr manual verification is supported.',
+  provider: z.enum(['CBE', 'TELEBIRR', 'AWASH'], {
+    error: 'Supported manual providers are CBE, TELEBIRR, and AWASH.',
   }),
-  txnReference: z.string().min(3, 'Transaction reference required'),
+  txnReference: z.string().min(3, 'Transaction reference or receipt link required'),
   amount: z.number().positive().optional(),
   expectedAmount: z.number().positive().optional(),
   payerPhone: z.string().optional(),

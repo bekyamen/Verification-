@@ -195,6 +195,9 @@ export const verifyManualPayload = async (req: AuthenticatedRequest, res: Respon
     }
 
     const parsedParams = verifyManualSchema.parse(req.body);
+    const isAwashUrl =
+      parsedParams.provider === 'AWASH' && /^https?:\/\//i.test(parsedParams.txnReference.trim());
+    const dissectedAwash = parsedParams.provider === 'AWASH' ? dissectPayload(parsedParams.txnReference) : null;
 
     const result = await processVerification({
       branchId: context.branchId,
@@ -202,11 +205,16 @@ export const verifyManualPayload = async (req: AuthenticatedRequest, res: Respon
       organizationId: req.user?.organizationId,
       idempotencyKey: getIdempotencyKey(req),
       provider: parsedParams.provider,
-      txnReference: parsedParams.txnReference,
+      txnReference:
+        isAwashUrl && dissectedAwash?.txnReference
+          ? dissectedAwash.txnReference
+          : parsedParams.txnReference,
+      receiptUrl: isAwashUrl ? dissectedAwash?.receiptUrl || parsedParams.txnReference.trim() : undefined,
+      tokenHash: dissectedAwash?.tokenHash,
       amount: parsedParams.amount,
       expectedAmount: parsedParams.expectedAmount,
       payerPhone: parsedParams.payerPhone,
-      rawText: 'MANUAL_ENTRY',
+      rawText: parsedParams.provider === 'AWASH' ? parsedParams.txnReference : 'MANUAL_ENTRY',
     });
 
     res.status(result.status).json(result.result);

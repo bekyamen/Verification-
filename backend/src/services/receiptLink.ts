@@ -12,9 +12,12 @@
  *   if (!parsed) { reject(); }
  */
 
+import { validateAwashReceiptUrl } from './verifyAwash';
+
 export type ParsedReceiptLink =
   | { provider: 'CBE';      ref: string }
-  | { provider: 'TELEBIRR'; ref: string };
+  | { provider: 'TELEBIRR'; ref: string }
+  | { provider: 'AWASH';    ref: string; url: string; tokenHash: string };
 
 // Exact hostnames (and their common OCR typo variant) that host real receipts.
 const CBE_RECEIPT_HOSTS = new Set([
@@ -49,6 +52,18 @@ export function parseReceiptLink(raw: string): ParsedReceiptLink | null {
   }
 
   const host = parsed.hostname.toLowerCase();
+
+  // ── Awash Bank ─────────────────────────────────────────────────────────────
+  if (host === 'awashpay.awashbank.com') {
+    const awashValid = validateAwashReceiptUrl(trimmed);
+    if (!awashValid.ok) return null;
+    return {
+      provider: 'AWASH',
+      ref: awashValid.token,
+      url: awashValid.url,
+      tokenHash: awashValid.tokenHash,
+    };
+  }
 
   // ── CBE ───────────────────────────────────────────────────────────────────
   if (CBE_RECEIPT_HOSTS.has(host)) {

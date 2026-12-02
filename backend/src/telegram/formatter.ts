@@ -301,6 +301,23 @@ export function formatVerificationResult({ httpStatus, result }: FormatOptions):
       const ethStr = formatEthiopian(validTxDate);
       const relStr = formatRelativeTime(validTxDate, validVerifyDate);
 
+      if (provider.toUpperCase() === 'AWASH') {
+        const sender = esc(result.payerName || 'N/A');
+        const maskedRec = esc(result.receivingAccount || 'N/A');
+        const recName = esc(result.receiverName || party);
+        return (
+          `✅ *Verified / ተረጋግጧል*\n\n` +
+          `🏦 \`AWASH \\(beta\\)\`\n` +
+          `💰 *ETB ${cleanAmt}*\n` +
+          `🔖 \`${esc(ref)}\`\n` +
+          `👤 Sender / ላኪ: *${sender}*\n` +
+          `📥 Receiver / ተቀባይ: \`${maskedRec}\` \\(${recName}\\)\n` +
+          `📅 ${esc(gregStr)}\n` +
+          (ethStr ? `   \\(${esc(ethStr)}\\)\n` : '') +
+          (relStr ? `   ${esc(relStr)}` : '')
+        );
+      }
+
       return (
         `✅ *Verified / ተረጋግጧል*\n\n` +
         `🏦 \`${esc(provider)}\`\n` +
@@ -313,8 +330,47 @@ export function formatVerificationResult({ httpStatus, result }: FormatOptions):
       );
     }
 
+    case 'NEEDS_REVIEW': {
+      const cleanAmt = fmtCleanAmount(result.settledAmount ?? result.amount ?? 0);
+      const rawTxDate = result.transactionDate || result.createdAt;
+      const txDate = rawTxDate ? new Date(rawTxDate) : new Date();
+      const validTxDate = isNaN(txDate.getTime()) ? new Date() : txDate;
+      const gregStr = formatGregorian(validTxDate);
+      const ethStr = formatEthiopian(validTxDate);
+      return (
+        `⚠️ *Needs Review / ክለሳ ያስፈልጋል*\n\n` +
+        `🏦 \`${esc(provider)}${provider.toUpperCase() === 'AWASH' ? ' \\(beta\\)' : ''}\`\n` +
+        `💰 *ETB ${cleanAmt}*\n` +
+        `🔖 \`${esc(ref)}\`\n` +
+        `👤 Sender / ላኪ: *${payer}*\n` +
+        `📥 Receiver / ተቀባይ: \`${receiver}\`${result.receiverName ? ` \\(${esc(result.receiverName)}\\)` : ''}\n` +
+        `📅 ${esc(gregStr)}${ethStr ? ` \\(${esc(ethStr)}\\)` : ''}\n\n` +
+        `📋 ${message || 'Receiver account pattern matched, but the receiver name differs\\. Please verify manually\\.'}\n` +
+        `የአካውንት ቁጥሩ ተመሳሳይ ቢሆንም የተቀባዩ ስም አልተዛመደም። እባክዎ በእጅ ያረጋግጡ።\n\n` +
+        `_ℹ️ No verification credit was deducted\\._`
+      );
+    }
+
     case 'ACCOUNT_NOT_REGISTERED':
     case 'WRONG_RECEIVER': {
+      if (provider.toUpperCase() === 'AWASH' && result.awashResult === 'MISMATCH') {
+        const cleanAmt = fmtCleanAmount(result.settledAmount ?? result.amount ?? 0);
+        const rawTxDate = result.transactionDate || result.createdAt;
+        const txDate = rawTxDate ? new Date(rawTxDate) : new Date();
+        const validTxDate = isNaN(txDate.getTime()) ? new Date() : txDate;
+        const gregStr = formatGregorian(validTxDate);
+        return (
+          `❌ *Mismatch / ያልተዛመደ ደረሰኝ*\n\n` +
+          `🏦 \`AWASH \\(beta\\)\`\n` +
+          `💰 *ETB ${cleanAmt}*\n` +
+          `🔖 \`${esc(ref)}\`\n` +
+          `👤 Sender / ላኪ: *${payer}*\n` +
+          `📥 Receiver / ተቀባይ: \`${receiver}\`\n` +
+          `📅 ${esc(gregStr)}\n\n` +
+          `📋 ${message || 'Receiver account does not match your registered Awash account\\.'}\n` +
+          `ተቀባዩ አካውንት ከተመዘገበው የአዋሽ ባንክ አካውንትዎ ጋር አይዛመድም።`
+        );
+      }
       return formatAccountNotRegistered(result);
     }
 
@@ -351,16 +407,49 @@ export function formatVerificationResult({ httpStatus, result }: FormatOptions):
 
     case 'AMOUNT_MISMATCH':
       return (
-        `❌ *AMOUNT MISMATCH*\n\n` +
-        `The paid amount does not match the expected amount\\.\n\n` +
-        `🏦 Provider: \`${provider}\`\n` +
-        `🔖 Reference: \`${ref}\`\n` +
+        `❌ *${result.awashResult === 'UNDERPAID' ? 'UNDERPAID / ያልተሟላ ክፍያ' : 'AMOUNT MISMATCH'}*\n\n` +
+        `The paid amount does not match the expected amount\\.\n` +
+        `የተከፈለው መጠን ከሚጠበቀው ያነሰ ነው።\n\n` +
+        `🏦 Provider: \`${esc(provider)}\`\n` +
+        `🔖 Reference: \`${esc(ref)}\`\n` +
+        (result.payerName ? `👤 Sender / ላኪ: *${payer}*\n` : '') +
+        (result.receivingAccount ? `📥 Receiver / ተቀባይ: \`${receiver}\`\n` : '') +
         `💰 Actual paid: *${esc(amount)}*\n` +
         (expected ? `💵 Expected: *${esc(expected)}*\n` : '') +
+        (result.shortfall != null ? `⚠️ Shortfall / የጎደለ: *${esc(fmtAmount(result.shortfall))}*\n` : '') +
         `\n_⚠ Mismatch recorded by CheckFlow ET_`
       );
 
     case 'INVALID_RECEIPT': {
+      if (result.awashResult === 'UNVERIFIABLE' || result.code === 'UNVERIFIABLE') {
+        return (
+          `❔ *UNVERIFIABLE / ደረሰኙን ማንበብ አልተቻለም*\n\n` +
+          `🏦 Provider: \`${esc(provider)}\`\n` +
+          `📋 ${message || 'The receipt page could not be parsed right now\\.'}\n\n` +
+          `ይህን የአዋሽ ደረሰኝ ገጽ ማንበብ አልተቻለም።\n` +
+          `_ℹ️ No verification credit was deducted\\._`
+        );
+      }
+
+      if (provider.toUpperCase() === 'AWASH' && result.awashResult === 'MISMATCH') {
+        const cleanAmt = fmtCleanAmount(result.settledAmount ?? result.amount ?? 0);
+        const rawTxDate = result.transactionDate || result.createdAt;
+        const txDate = rawTxDate ? new Date(rawTxDate) : new Date();
+        const validTxDate = isNaN(txDate.getTime()) ? new Date() : txDate;
+        const gregStr = formatGregorian(validTxDate);
+        return (
+          `❌ *MISMATCH / የደረሰኝ አለመዛመድ*\n\n` +
+          `🏦 \`AWASH \\(beta\\)\`\n` +
+          `💰 *ETB ${cleanAmt}*\n` +
+          `🔖 \`${esc(ref)}\`\n` +
+          `👤 Sender / ላኪ: *${payer}*\n` +
+          `📥 Receiver / ተቀባይ: \`${receiver}\`\n` +
+          `📅 ${esc(gregStr)}\n\n` +
+          `📋 ${message}\n` +
+          `ደረሰኙ የጊዜ ገደብ ወይም የመረጃ መስፈርቱን አላሟላም።`
+        );
+      }
+
       const isNotRegistered =
         result.code === 'ACCOUNT_NOT_REGISTERED' ||
         result.code === 'WRONG_RECEIVER' ||
