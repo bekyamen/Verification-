@@ -260,7 +260,7 @@ export const processVerification = async (options: VerificationRequest): Promise
       };
     }
 
-    if (['CBE', 'TELEBIRR', 'AWASH'].includes(provider) && registeredAccounts.length === 0) {
+    if (['CBE', 'TELEBIRR', 'AWASH', 'BOA'].includes(provider) && registeredAccounts.length === 0) {
       return {
         status: 422,
         result: {
@@ -331,7 +331,7 @@ export const processVerification = async (options: VerificationRequest): Promise
       providerResult = await verifier.verify({
         ...options,
         receivingAccount: expectedReceiverAccount,
-        senderAccount: undefined,
+        senderAccount: options.senderAccount,
         expectedReceiverAccount,
         registeredAccounts,
       });

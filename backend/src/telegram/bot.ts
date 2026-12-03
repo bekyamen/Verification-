@@ -33,6 +33,7 @@ import { runImageVerification } from '../services/imageVerify.service';
 import { processVerification } from '../services/verification.service';
 import { dissectPayload } from '../services/linkDissector';
 import { parseRawText } from '../services/receiptParser.service';
+import { parseBoaReferenceAndSuffix, validateBoaReceiptUrl } from '../services/verifyAbyssinia';
 import { accountsCache } from '../utils/verifyCache';
 import prisma from '../utils/prisma';
 import logger from '../utils/logger';
@@ -225,8 +226,67 @@ function buildManualProviderKeyboard(): InlineKeyboard {
     .text('📱 Telebirr', 'manual_prov:TELEBIRR')
     .row()
     .text('🏦 Awash Bank (Beta)', 'manual_prov:AWASH')
+    .text('🏦 BOA', 'manual_prov:BOA')
     .row()
     .text('❌ Cancel', 'manual_cancel');
+}
+
+function buildManualPromptText(provider: Provider): string {
+  if (provider === 'AWASH') {
+    return `✏️ Paste the *AWASH* receipt link \\(https://awashpay\\.awashbank\\.com:8225/\\.\\.\\.\\) optionally followed by expected amount \\(or /cancel\\):`;
+  }
+  if (provider === 'BOA') {
+    return `✏️ Enter the *BOA* reference \\+ last 5 sender digits \\(e\\.g\\. \`FT262597FRJ612345\` or \`FT262597FRJ6 12345\`\\) or BOA slip URL, optionally followed by expected amount \\(or /cancel\\):`;
+  }
+  const example = provider === 'CBE' ? 'FT26300XXXXX 1500' : 'DA83XXXXXX 500';
+  return `✏️ Enter the *${escMd(provider)}* transaction reference optionally followed by expected amount \\(e\\.g\\. \`${example}\`, or /cancel\\):`;
+}
+
+function parseManualInput(provider: Provider, rawTokens: string[], fullText: string): {
+  txnReference: string;
+  receiptUrl?: string;
+  tokenHash?: string;
+  senderAccount?: string;
+  amount?: number;
+} {
+  if (provider === 'AWASH') {
+    const rawRefArg = rawTokens[0];
+    const dissected = dissectPayload(fullText);
+    const amountVal = rawTokens[1] ? parseFloat(rawTokens[1]) : undefined;
+    return {
+      txnReference: dissected.txnReference || rawRefArg,
+      receiptUrl: dissected.receiptUrl || rawRefArg,
+      tokenHash: dissected.tokenHash,
+      amount: amountVal !== undefined && !isNaN(amountVal) && amountVal > 0 ? amountVal : undefined,
+    };
+  }
+  if (provider === 'BOA') {
+    const parsedBoa = parseBoaReferenceAndSuffix({ rawText: fullText, txnReference: rawTokens[0] });
+    let senderAccount = parsedBoa.suffix ?? undefined;
+    let amountTokenIdx = 1;
+    // Allow "/manual BOA FT262597FRJ6 12345 [amount]" when suffix is passed as a 2nd token
+    if (!senderAccount && rawTokens[1] && /^\d{5}$/.test(rawTokens[1]) && (rawTokens[2] || !fullText.includes('http'))) {
+      if (rawTokens.length >= 3 || rawTokens[1].length === 5) {
+        senderAccount = rawTokens[1];
+        amountTokenIdx = 2;
+      }
+    }
+    const urlMatch = fullText.match(/https?:\/\/[^\s<>"{}|\\^`[\]]+/i);
+    const urlCheck = urlMatch ? validateBoaReceiptUrl(urlMatch[0]) : null;
+    const receiptUrl = urlCheck && urlCheck.ok ? urlCheck.url : undefined;
+    const amountVal = rawTokens[amountTokenIdx] ? parseFloat(rawTokens[amountTokenIdx]) : undefined;
+    return {
+      txnReference: parsedBoa.reference || rawTokens[0].toUpperCase(),
+      receiptUrl,
+      senderAccount,
+      amount: amountVal !== undefined && !isNaN(amountVal) && amountVal > 0 ? amountVal : undefined,
+    };
+  }
+  const amountVal = rawTokens[1] ? parseFloat(rawTokens[1]) : undefined;
+  return {
+    txnReference: rawTokens[0].toUpperCase(),
+    amount: amountVal !== undefined && !isNaN(amountVal) && amountVal > 0 ? amountVal : undefined,
+  };
 }
 
 function getWizard(chatId: number): WizardState | null {
@@ -665,19 +725,13 @@ export function createBot(): Bot {
         provider: providerArg as Provider,
         expiresAt: Date.now() + WIZARD_TIMEOUT_MS,
       });
-      await ctx.reply(
-        providerArg === 'AWASH'
-          ? `✏️ Send the *AWASH* receipt link \\(https://awashpay\\.awashbank\\.com:8225/\\.\\.\\.\\) optionally followed by expected amount:`
-          : `✏️ Send the *${escMd(providerArg)}* transaction reference optionally followed by expected amount:`,
-        { parse_mode: 'MarkdownV2' }
-      );
+      await ctx.reply(buildManualPromptText(providerArg as Provider), { parse_mode: 'MarkdownV2' });
       return;
     }
 
-    const rawRefArg = providerArg === 'AWASH' ? args[1] : args[1].toUpperCase();
-    const dissectedAwash = providerArg === 'AWASH' ? dissectPayload(rawRefArg) : null;
-    const txnRef = providerArg === 'AWASH' && dissectedAwash?.txnReference ? dissectedAwash.txnReference : rawRefArg;
-    const amount      = args[2] ? parseFloat(args[2]) : undefined;
+    const manualParsed = parseManualInput(providerArg as Provider, args.slice(1), args.slice(1).join(' '));
+    const txnRef = manualParsed.txnReference;
+    const amount = manualParsed.amount;
 
     const fromId  = ctx.from?.id;
     const userCtx = await resolveUserContext(fromId);
@@ -700,11 +754,12 @@ export function createBot(): Bot {
         telegramUserId: userCtx.telegramId,
         provider:      providerArg as any,
         txnReference:  txnRef,
-        receiptUrl:    providerArg === 'AWASH' ? (dissectedAwash?.receiptUrl || rawRefArg) : undefined,
-        tokenHash:     dissectedAwash?.tokenHash,
+        receiptUrl:    manualParsed.receiptUrl,
+        tokenHash:     manualParsed.tokenHash,
+        senderAccount: manualParsed.senderAccount,
         amount:        amount,
         expectedAmount: amount,
-        rawText:       providerArg === 'AWASH' ? rawRefArg : 'TELEGRAM_MANUAL_ENTRY',
+        rawText:       providerArg === 'AWASH' || providerArg === 'BOA' ? args.slice(1).join(' ') : 'TELEGRAM_MANUAL_ENTRY',
       });
 
       logger.info(`[telegram] manual result: ${formatStatusLine(outcome.result)}`);
@@ -717,7 +772,7 @@ export function createBot(): Bot {
     }
   });
 
-  bot.callbackQuery(/^manual_prov:(CBE|TELEBIRR|AWASH)$/, async (ctx) => {
+  bot.callbackQuery(/^manual_prov:(CBE|TELEBIRR|AWASH|BOA)$/, async (ctx) => {
     await ctx.answerCallbackQuery().catch(() => {});
     const chatId = ctx.chat?.id;
     const fromId = ctx.from?.id;
@@ -735,12 +790,7 @@ export function createBot(): Bot {
       provider: chosen,
       expiresAt: Date.now() + WIZARD_TIMEOUT_MS,
     });
-    await ctx.reply(
-      chosen === 'AWASH'
-        ? `✏️ Paste the *AWASH* receipt link \\(https://awashpay\\.awashbank\\.com:8225/\\.\\.\\.\\) optionally followed by expected amount \\(or /cancel\\):`
-        : `✏️ Enter the *${escMd(chosen)}* transaction reference optionally followed by expected amount \\(e\\.g\\. \`${chosen === 'CBE' ? 'FT26300XXXXX 1500' : 'DA83XXXXXX 500'}\`, or /cancel\\):`,
-      { parse_mode: 'MarkdownV2' }
-    );
+    await ctx.reply(buildManualPromptText(chosen), { parse_mode: 'MarkdownV2' });
   });
 
   bot.callbackQuery('manual_cancel', async (ctx) => {
@@ -1031,11 +1081,7 @@ export function createBot(): Bot {
 
       const parts = text.trim().split(/\s+/);
       const prov = manualSession.provider;
-      const rawRefArg = prov === 'AWASH' ? parts[0] : parts[0].toUpperCase();
-      const dissectedAwash = prov === 'AWASH' ? dissectPayload(text) : null;
-      const txnRef = prov === 'AWASH' && dissectedAwash?.txnReference ? dissectedAwash.txnReference : rawRefArg;
-      const amountVal = parts[1] ? parseFloat(parts[1]) : undefined;
-      const amount = amountVal !== undefined && !isNaN(amountVal) && amountVal > 0 ? amountVal : undefined;
+      const manualParsed = parseManualInput(prov, parts, text);
       clearManualWizard(chatId);
 
       await sendTyping(ctx);
@@ -1047,12 +1093,13 @@ export function createBot(): Bot {
           organizationId: userCtx.organizationId,
           telegramUserId: userCtx.telegramId,
           provider: prov as any,
-          txnReference: txnRef,
-          receiptUrl: prov === 'AWASH' ? (dissectedAwash?.receiptUrl || rawRefArg) : undefined,
-          tokenHash: dissectedAwash?.tokenHash,
-          amount,
-          expectedAmount: amount,
-          rawText: prov === 'AWASH' ? text : 'TELEGRAM_MANUAL_ENTRY',
+          txnReference: manualParsed.txnReference,
+          receiptUrl: manualParsed.receiptUrl,
+          tokenHash: manualParsed.tokenHash,
+          senderAccount: manualParsed.senderAccount,
+          amount: manualParsed.amount,
+          expectedAmount: manualParsed.amount,
+          rawText: prov === 'AWASH' || prov === 'BOA' ? text : 'TELEGRAM_MANUAL_ENTRY',
         });
         logger.info(`[telegram] guided manual result: ${formatStatusLine(outcome.result)}`);
         await ctx.reply(formatVerificationResult({ httpStatus: outcome.status, result: outcome.result }), {

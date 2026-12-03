@@ -1,6 +1,7 @@
 import { Provider } from '@prisma/client';
 import { parseReceiptLink } from './receiptLink';
 import { extractAndValidateAwashUrl } from './verifyAwash';
+import { parseBoaReferenceAndSuffix, validateBoaReceiptUrl } from './verifyAbyssinia';
 
 export interface NormalizedPayload {
   provider: Provider;
@@ -62,6 +63,12 @@ export const dissectPayload = (input: string): NormalizedPayload => {
         normalized.txnReference = parsed.ref;
         normalized.receiptUrl = parsed.url;
         normalized.tokenHash = parsed.tokenHash;
+      } else if (parsed.provider === 'BOA') {
+        normalized.provider = 'BOA';
+        const boaParts = parseBoaReferenceAndSuffix({ receiptUrl: parsed.url, txnReference: parsed.ref });
+        normalized.txnReference = boaParts.reference || parsed.ref;
+        if (boaParts.suffix) normalized.senderAccount = boaParts.suffix;
+        normalized.receiptUrl = parsed.url;
       } else if (parsed.provider === 'CBE') {
         normalized.provider = 'CBE';
         // The ref from receiptLink is the token/path or query value;
@@ -176,6 +183,20 @@ export const dissectPayload = (input: string): NormalizedPayload => {
     return normalized as NormalizedPayload;
   }
   
+  // Bank of Abyssinia (BOA) URL embedded in surrounding text
+  const embeddedBoaUrlMatch = text.match(/https:\/\/cs\.bankofabyssinia\.com\/\S+/i);
+  if (embeddedBoaUrlMatch) {
+    const validBoa = validateBoaReceiptUrl(embeddedBoaUrlMatch[0]);
+    if (validBoa.ok) {
+      normalized.provider = 'BOA';
+      const boaParts = parseBoaReferenceAndSuffix({ receiptUrl: validBoa.url });
+      normalized.txnReference = boaParts.reference || validBoa.combinedId;
+      if (boaParts.suffix) normalized.senderAccount = boaParts.suffix;
+      normalized.receiptUrl = validBoa.url;
+      return normalized as NormalizedPayload;
+    }
+  }
+
   // CBE v2 receipt link or standalone v2- token (case-sensitive!)
   const cbeV2UrlMatch = text.match(/https?:\/\/(?:mbreciept|mbreceipt)\.cbe\.com\.et\/([A-Za-z0-9_-]{12,60})/i);
   const cbeV2TokenMatch = text.match(/\b(v2-[A-Za-z0-9_-]{10,60})\b/i);
@@ -221,9 +242,15 @@ export const dissectPayload = (input: string): NormalizedPayload => {
     return normalized as NormalizedPayload;
   }
 
-  if (upperText.includes('BOA') || upperText.includes('ABYSSINIA')) {
+  if (/\bBOA\b/.test(upperText) || upperText.includes('ABYSSINIA')) {
     normalized.provider = 'BOA';
-    if (!normalized.txnReference) normalized.txnReference = (upperText.match(/\b(FT[A-Z0-9]{8,14})\b/))?.[0] || extractGenericRef(upperText);
+    const boaParts = parseBoaReferenceAndSuffix({ rawText: text });
+    if (!normalized.txnReference) {
+      normalized.txnReference = boaParts.reference || (upperText.match(/\b(FT[A-Z0-9]{8,14})\b/))?.[0] || extractGenericRef(upperText);
+    }
+    if (!normalized.senderAccount && boaParts.suffix) {
+      normalized.senderAccount = boaParts.suffix;
+    }
     return normalized as NormalizedPayload;
   }
   

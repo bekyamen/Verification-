@@ -13,11 +13,13 @@
  */
 
 import { validateAwashReceiptUrl } from './verifyAwash';
+import { validateBoaReceiptUrl } from './verifyAbyssinia';
 
 export type ParsedReceiptLink =
   | { provider: 'CBE';      ref: string }
   | { provider: 'TELEBIRR'; ref: string }
-  | { provider: 'AWASH';    ref: string; url: string; tokenHash: string };
+  | { provider: 'AWASH';    ref: string; url: string; tokenHash: string }
+  | { provider: 'BOA';      ref: string; url: string };
 
 // Exact hostnames (and their common OCR typo variant) that host real receipts.
 const CBE_RECEIPT_HOSTS = new Set([
@@ -62,6 +64,17 @@ export function parseReceiptLink(raw: string): ParsedReceiptLink | null {
       ref: awashValid.token,
       url: awashValid.url,
       tokenHash: awashValid.tokenHash,
+    };
+  }
+
+  // ── Bank of Abyssinia (BOA) ────────────────────────────────────────────────
+  if (host === 'cs.bankofabyssinia.com') {
+    const boaValid = validateBoaReceiptUrl(trimmed);
+    if (!boaValid.ok) return null;
+    return {
+      provider: 'BOA',
+      ref: boaValid.combinedId,
+      url: boaValid.url,
     };
   }
 

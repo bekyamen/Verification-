@@ -45,6 +45,7 @@ export const getOrganizationAccounts = async (req: AuthenticatedRequest, res: Re
       CBE: [],
       TELEBIRR: [],
       AWASH: [],
+      BOA: [],
     };
 
     for (const acc of accounts) {

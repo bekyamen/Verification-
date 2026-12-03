@@ -100,6 +100,7 @@ export interface ProviderVerifier {
 
 import { CbeVerifier } from './cbeVerifier';
 import { AwashVerifier as RealAwashVerifier } from './awashVerifier';
+import { BoaVerifier as RealBoaVerifier } from './boaVerifier';
 
 // 3. Dashen
 export class DashenVerifier implements ProviderVerifier {
@@ -207,14 +208,14 @@ export class SiinqeeVerifier implements ProviderVerifier {
   }
 }
 
-// Universal Registry — active verifiers: CBE, TELEBIRR, AWASH (beta).
+// Universal Registry — active verifiers: CBE, TELEBIRR, AWASH (beta), BOA.
 // Other providers remain null; the service returns INVALID_RECEIPT for them.
 export const verifierRegistry: Record<Provider, ProviderVerifier | null> = {
   CBE: new CbeVerifier(),
   TELEBIRR: new TelebirrVerifier(),
   DASHEN: null,
   AWASH: new RealAwashVerifier(),
-  BOA: null,
+  BOA: new RealBoaVerifier(),
   ZEMEN: null,
   CBE_BIRR: null,
   MPESA: null,

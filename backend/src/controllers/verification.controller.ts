@@ -5,6 +5,7 @@ import { verifyTextSchema, verifyUrlSchema, verifyManualSchema } from '../valida
 import { parseRawText } from '../services/receiptParser.service';
 import { processVerification } from '../services/verification.service';
 import { dissectPayload } from '../services/linkDissector';
+import { parseBoaReferenceAndSuffix } from '../services/verifyAbyssinia';
 import { runImageVerification } from '../services/imageVerify.service';
 import { verifyTelebirrReceiptWithPayProof } from '../services/payproof.service';
 import prisma from '../utils/prisma';
@@ -198,6 +199,17 @@ export const verifyManualPayload = async (req: AuthenticatedRequest, res: Respon
     const isAwashUrl =
       parsedParams.provider === 'AWASH' && /^https?:\/\//i.test(parsedParams.txnReference.trim());
     const dissectedAwash = parsedParams.provider === 'AWASH' ? dissectPayload(parsedParams.txnReference) : null;
+    const isBoaUrl =
+      parsedParams.provider === 'BOA' && /^https?:\/\//i.test(parsedParams.txnReference.trim());
+    const boaParts =
+      parsedParams.provider === 'BOA'
+        ? parseBoaReferenceAndSuffix({
+            txnReference: parsedParams.txnReference,
+            receiptUrl: isBoaUrl ? parsedParams.txnReference.trim() : undefined,
+            senderAccount: parsedParams.senderAccount,
+            rawText: parsedParams.txnReference,
+          })
+        : null;
 
     const result = await processVerification({
       branchId: context.branchId,
@@ -208,13 +220,23 @@ export const verifyManualPayload = async (req: AuthenticatedRequest, res: Respon
       txnReference:
         isAwashUrl && dissectedAwash?.txnReference
           ? dissectedAwash.txnReference
+          : boaParts?.reference
+          ? boaParts.reference
           : parsedParams.txnReference,
-      receiptUrl: isAwashUrl ? dissectedAwash?.receiptUrl || parsedParams.txnReference.trim() : undefined,
+      receiptUrl: isAwashUrl
+        ? dissectedAwash?.receiptUrl || parsedParams.txnReference.trim()
+        : isBoaUrl
+        ? parsedParams.txnReference.trim()
+        : undefined,
       tokenHash: dissectedAwash?.tokenHash,
+      senderAccount: boaParts?.suffix || parsedParams.senderAccount,
       amount: parsedParams.amount,
       expectedAmount: parsedParams.expectedAmount,
       payerPhone: parsedParams.payerPhone,
-      rawText: parsedParams.provider === 'AWASH' ? parsedParams.txnReference : 'MANUAL_ENTRY',
+      rawText:
+        parsedParams.provider === 'AWASH' || parsedParams.provider === 'BOA'
+          ? parsedParams.txnReference
+          : 'MANUAL_ENTRY',
     });
 
     res.status(result.status).json(result.result);

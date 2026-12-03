@@ -19,6 +19,7 @@ import { decodeReceiptQr } from './qrDecoder';
 import { dissectPayload } from './linkDissector';
 import { parseReceiptLink } from './receiptLink';
 import { extractAndValidateAwashUrl } from './verifyAwash';
+import { parseBoaReferenceAndSuffix, validateBoaReceiptUrl } from './verifyAbyssinia';
 import { processVerification } from './verification.service';
 import { verifyTelebirrReceiptWithPayProof } from './payproof.service';
 import { notifyAdminsOnCashierVerification } from './notification.service';
@@ -456,7 +457,7 @@ export function directTelebirrAvailable(): boolean {
 export async function quickDetectProvider(
   buffer: Buffer,
   mimetype: string
-): Promise<'CBE' | 'TELEBIRR' | 'AWASH' | 'UNKNOWN'> {
+): Promise<'CBE' | 'TELEBIRR' | 'AWASH' | 'BOA' | 'UNKNOWN'> {
   // 1. Check QR code if decodable (< 350ms)
   try {
     const qr = await Promise.race([
@@ -466,6 +467,9 @@ export async function quickDetectProvider(
     if (qr) {
       if (/awashpay\.awashbank\.com|awashbank|awash\s*bank/i.test(qr)) {
         return 'AWASH';
+      }
+      if (/cs\.bankofabyssinia\.com|bankofabyssinia/i.test(qr)) {
+        return 'BOA';
       }
       if (/cbe\.com\.et|apps\.cbe|mbreceipt|\bFT[A-Z0-9]{8,16}\b/i.test(qr)) {
         return 'CBE';
@@ -519,6 +523,9 @@ export async function quickDetectProvider(
       const text = parsed.text || '';
       if (/awashpay\.awashbank\.com|AwashBank|Awash\s*Bank|AwashBirr/i.test(text)) {
         return 'AWASH';
+      }
+      if (/cs\.bankofabyssinia\.com|Bank\s*of\s*Abyssinia|Abyssinia|Within\s*BOA/i.test(text)) {
+        return 'BOA';
       }
       if (/Commercial Bank of Ethiopia|CBE|\bFT[A-Z0-9]{8,14}\b/i.test(text)) {
         return 'CBE';
@@ -671,6 +678,66 @@ async function verifyAwashImageLocally(params: {
   };
 }
 
+async function verifyBoaImageLocally(params: {
+  branchId: string;
+  cashierId: string;
+  organizationId?: string;
+  expectedAmount?: number;
+  qrValue: string | null;
+  ocrText: string;
+  ocrTxnId: string | null;
+  ocrAmount: number | null;
+  onProgress?: (stage: 'reading' | 'checking_bank') => void;
+}): Promise<VerificationOutcome> {
+  const combinedRawText = [params.qrValue, params.ocrText].filter(Boolean).join('\n');
+  const qrParsed = params.qrValue ? parseBoaReferenceAndSuffix({ rawText: params.qrValue }) : null;
+  const combinedParsed = parseBoaReferenceAndSuffix({ rawText: combinedRawText });
+  const ocrFtMatch = params.ocrText.match(/\b(FT[A-Z0-9]{8,20})\b/i);
+
+  const txnReference =
+    qrParsed?.reference ||
+    combinedParsed.reference ||
+    params.ocrTxnId ||
+    (ocrFtMatch ? ocrFtMatch[1].toUpperCase() : null);
+
+  const senderSuffix = qrParsed?.suffix || combinedParsed.suffix || undefined;
+
+  const urlMatch = combinedRawText.match(/https?:\/\/[^\s<>"{}|\\^`[\]]+/i);
+  const urlCheck = urlMatch ? validateBoaReceiptUrl(urlMatch[0]) : null;
+  const receiptUrl = urlCheck && urlCheck.ok ? urlCheck.url : undefined;
+
+  if (!txnReference) {
+    return {
+      status: 422,
+      result: {
+        status: 'INVALID_RECEIPT',
+        message: 'Hold steady, use good light, and fill the frame.',
+        provider: 'BOA',
+        txnReference: null,
+      },
+    };
+  }
+
+  try { params.onProgress?.('checking_bank'); } catch {}
+  const normalized = combinedRawText ? dissectPayload(combinedRawText) : null;
+  const outcome = await processVerification({
+    branchId: params.branchId,
+    cashierId: params.cashierId,
+    organizationId: params.organizationId,
+    provider: 'BOA',
+    txnReference,
+    receiptUrl,
+    senderAccount: senderSuffix,
+    amount: params.ocrAmount || normalized?.amount || undefined,
+    expectedAmount: params.expectedAmount,
+    rawText: combinedRawText,
+    receiptImageUrl: 'UPLOADED_FILE_PROOF',
+    skipQuota: true,
+  });
+
+  return { status: outcome.status, result: outcome.result };
+}
+
 async function runImageVerificationInner(
   opts: ImageVerificationOptions
 ): Promise<VerificationOutcome> {
@@ -700,6 +767,28 @@ async function runImageVerificationInner(
     return verifyAwashImageLocally({
       branchId,
       cashierId,
+      expectedAmount,
+      qrValue,
+      ocrText: ocrResult?.rawText || '',
+      ocrTxnId: ocrResult?.txnReference || null,
+      ocrAmount: ocrResult?.amount || null,
+      onProgress,
+    });
+  }
+
+  // ── Fast Path for BOA (100% Independent Local Logic, ZERO PayProof calls) ─────
+  if (effectiveProvider === 'BOA') {
+    const [qrValue, ocrResult] = await Promise.all([
+      Promise.race([
+        decodeReceiptQr(buffer, mimetype).catch(() => null),
+        new Promise<null>((r) => setTimeout(() => r(null), 1200)),
+      ]),
+      parseFileBuffer(buffer, mimetype).catch(() => null),
+    ]);
+    return verifyBoaImageLocally({
+      branchId,
+      cashierId,
+      organizationId,
       expectedAmount,
       qrValue,
       ocrText: ocrResult?.rawText || '',
@@ -941,6 +1030,8 @@ async function runImageVerificationInner(
   if (detectedProvider === 'UNKNOWN') {
     if (/AWASH\s*BANK|AWASHBANK|AWASHBIRR|AWASHPAY\.AWASHBANK\.COM|EDRRF\s*CONTRIBUTION/i.test(ocrText)) {
       detectedProvider = 'AWASH';
+    } else if (/BANK\s*OF\s*ABYSSINIA|ABYSSINIA|WITHIN\s*BOA|CS\.BANKOFABYSSINIA\.COM|\bBOA\b/i.test(ocrText)) {
+      detectedProvider = 'BOA';
     } else if (/CBE|COMMERCIAL BANK|\bFT[A-Z0-9]{8,14}\b/i.test(ocrText)) {
       detectedProvider = 'CBE';
     } else if (/TELEBIRR|ETHIO TELECOM/i.test(ocrText)) {
@@ -953,6 +1044,21 @@ async function runImageVerificationInner(
     return verifyAwashImageLocally({
       branchId,
       cashierId,
+      expectedAmount,
+      qrValue,
+      ocrText,
+      ocrTxnId: ocrResult?.txnReference || null,
+      ocrAmount: ocrResult?.amount || null,
+      onProgress,
+    });
+  }
+
+  // Independent BOA handling (NEVER routed through PayProof)
+  if (detectedProvider === 'BOA') {
+    return verifyBoaImageLocally({
+      branchId,
+      cashierId,
+      organizationId,
       expectedAmount,
       qrValue,
       ocrText,
@@ -995,11 +1101,25 @@ async function runImageVerificationInner(
     }
   }
 
-  // Handle AWASH if discovered via dissectPayload (still NEVER call PayProof)
+  // Handle AWASH / BOA if discovered via dissectPayload (still NEVER call PayProof)
   if (detectedProvider === 'AWASH') {
     return verifyAwashImageLocally({
       branchId,
       cashierId,
+      expectedAmount,
+      qrValue,
+      ocrText,
+      ocrTxnId: txnReference,
+      ocrAmount: ocrResult?.amount || null,
+      onProgress,
+    });
+  }
+
+  if (detectedProvider === 'BOA') {
+    return verifyBoaImageLocally({
+      branchId,
+      cashierId,
+      organizationId,
       expectedAmount,
       qrValue,
       ocrText,

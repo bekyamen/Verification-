@@ -64,6 +64,25 @@ export const parseRawText = (rawText: string): ExtractedReceiptData => {
     amount = extractAmount(normalizedText);
   }
 
+  // Heuristics for Bank of Abyssinia (BOA) — MUST run before CBE because BOA references also start with FT
+  else if (
+    normalizedText.includes('BANK OF ABYSSINIA') ||
+    normalizedText.includes('ABYSSINIA') ||
+    normalizedText.includes('WITHIN BOA') ||
+    normalizedText.includes('CS.BANKOFABYSSINIA.COM') ||
+    /\bBOA\b/.test(normalizedText)
+  ) {
+    provider = 'BOA';
+    const boaCombinedMatch = normalizedText.match(/\b(FT[A-Z0-9]{13,20})\b/);
+    const boaRefMatch = normalizedText.match(/\b(FT[A-Z0-9]{8,12})\b/);
+    if (boaCombinedMatch?.[1]) {
+      txnReference = boaCombinedMatch[1];
+    } else if (boaRefMatch?.[1]) {
+      txnReference = boaRefMatch[1];
+    }
+    amount = extractAmount(normalizedText);
+  }
+
   // Heuristics for CBE
   else if (normalizedText.includes('CBE') || normalizedText.includes('COMMERCIAL BANK') || normalizedText.includes('FT')) {
     provider = 'CBE';
