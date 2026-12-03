@@ -1,4 +1,5 @@
 import '../src/polyfills';
+import fs from 'fs';
 import { describe, it, beforeEach, afterEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import prisma from '../src/utils/prisma';
@@ -8,10 +9,13 @@ import {
   verifyAbyssinia,
   parseBoaDate,
   parseBoaReferenceAndSuffix,
+  tryDecryptBoaQrPayload,
   validateBoaReceiptUrl,
 } from '../src/services/verifyAbyssinia';
+import { decodeReceiptQr } from '../src/services/qrDecoder';
 import { BoaVerifier } from '../src/services/boaVerifier';
 import { processVerification } from '../src/services/verification.service';
+import { runImageVerification } from '../src/services/imageVerify.service';
 import { parseRawText, terminateOcrWorkers } from '../src/services/receiptParser.service';
 import { verifierRegistry } from '../src/services/verificationEngine';
 import { accountsCache } from '../src/utils/verifyCache';
@@ -624,5 +628,103 @@ describe('Bank of Abyssinia (BOA) Receipt Verification', () => {
     });
     assert.equal(dup.status, 409);
     assert.equal(dup.result.status, 'FLAGGED_DUPLICATE');
+  });
+
+  it('decrypts official BOA Base64 QR payload and refuses arbitrary text fallback without image proof', async () => {
+    const sampleQr =
+      'LSPHVAMZQtK9OliKZzmj3B2U8kukg7vNjmX0FX38pZ7wFfEURmP4J5vsGnn3udjyyqsxl7PQ9jVP8LZahdbEUMwzMry3MVJT0tOSUFOTeY4M+BHninzrWPmwAwonKHSikJJN0TZ7t8N0c16rpWy6GQ==';
+    const decoded = tryDecryptBoaQrPayload(sampleQr);
+    assert.ok(decoded);
+    assert.equal(decoded.reference, 'FT262597FRJ6');
+    assert.equal(decoded.amount, 12000);
+    assert.equal(decoded.payerAccount, '2****1795');
+    assert.equal(decoded.payerName, 'YORDANOS LULU KIBRET');
+    assert.equal(decoded.receiverAccount, '111759618');
+    assert.equal(decoded.receiverName, 'AMAKELECH ZIKE WEDERIE');
+    assert.equal(decoded.date?.toISOString(), '2026-09-16T15:54:53.000Z');
+    assert.equal(tryDecryptBoaQrPayload('not-a-valid-qr'), null);
+
+    // Register exact unmasked BOA receiver account 111759618
+    db.state.branches.set('br-boa-qr', {
+      id: 'br-boa-qr',
+      organizationId: 'org-boa-1',
+      organization: {
+        id: 'org-boa-1',
+        name: 'Abyssinia Shop',
+        bankSettlementAccounts: [
+          {
+            id: 'acc-boa-qr',
+            bankName: 'BOA',
+            accountNumber: '111759618',
+            accountHolderName: 'AMAKELECH ZIKE WEDERIE',
+            isActive: true,
+          },
+        ],
+      },
+    });
+    accountsCache.delete('branch:br-boa-qr');
+
+    // Text-only payload without UPLOADED_FILE_PROOF must NOT accept offline QR; still asks for 5-digit suffix
+    let httpCalled = false;
+    verifierRegistry.BOA = new BoaVerifier({
+      httpGet: async () => {
+        httpCalled = true;
+        throw new Error('should not be called');
+      },
+      sleepFn: async () => {},
+    });
+    const textAttempt = await processVerification({
+      branchId: 'br-boa-qr',
+      cashierId: 'cashier-1',
+      provider: 'BOA',
+      txnReference: 'FT262597FRJ6',
+      rawText: sampleQr,
+    });
+    assert.equal(textAttempt.status, 422);
+    assert.equal(textAttempt.result.status, 'NEEDS_INPUT');
+    assert.equal(httpCalled, false);
+
+    // Uploaded image proof with BOA QR verifies automatically WITHOUT prompting for 5 digits
+    const imgAttempt = await processVerification({
+      branchId: 'br-boa-qr',
+      cashierId: 'cashier-1',
+      provider: 'BOA',
+      txnReference: 'FT262597FRJ6',
+      rawText: sampleQr,
+      receiptImageUrl: 'UPLOADED_FILE_PROOF',
+      expectedAmount: 12000,
+    });
+    assert.equal(imgAttempt.status, 200);
+    assert.equal(imgAttempt.result.status, 'VERIFIED');
+    assert.equal(Number(imgAttempt.result.amount), 12000);
+    assert.equal(imgAttempt.result.receivingAccount, '111759618');
+    assert.equal(db.state.subscriptions.get('org-boa-1').usedInPeriod, 1);
+
+    // End-to-end real receipt screenshot image decode + verification (if sample fixture image exists on disk)
+    const realImgPath =
+      '/home/ma/.gemini/antigravity/brain/0eb8d20f-3331-497c-b2a4-776cfd10c7e1/.user_uploaded/media_1796323519943_297d0774.jpg';
+    if (fs.existsSync(realImgPath)) {
+      const imgBuf = fs.readFileSync(realImgPath);
+      const decodedQrStr = await decodeReceiptQr(imgBuf, 'image/jpeg');
+      assert.equal(decodedQrStr, sampleQr);
+
+      // Clear prior verified record on branch so full runImageVerification path executes cleanly
+      db.state.verificationRecords.clear();
+      const fullImgOutcome = await runImageVerification({
+        buffer: imgBuf,
+        mimetype: 'image/jpeg',
+        branchId: 'br-boa-qr',
+        cashierId: 'cashier-1',
+        organizationId: 'org-boa-1',
+        expectedAmount: 12000,
+      });
+      assert.equal(fullImgOutcome.status, 200);
+      assert.equal(fullImgOutcome.result.status, 'VERIFIED');
+      assert.equal(fullImgOutcome.result.provider, 'BOA');
+      assert.equal(fullImgOutcome.result.txnReference, 'FT262597FRJ6');
+      assert.equal(Number(fullImgOutcome.result.amount), 12000);
+      assert.equal(db.state.subscriptions.get('org-boa-1').usedInPeriod, 2);
+    }
+    accountsCache.delete('branch:br-boa-qr');
   });
 });

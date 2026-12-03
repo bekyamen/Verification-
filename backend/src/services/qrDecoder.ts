@@ -1,5 +1,6 @@
 import jsQR from 'jsqr';
 import { parseReceiptLink } from './receiptLink';
+import { tryDecryptBoaQrPayload } from './verifyAbyssinia';
 import { exec } from 'child_process';
 import util from 'util';
 import fs from 'fs';
@@ -86,6 +87,10 @@ export const decodeReceiptQr = async (buffer: Buffer, mimetype: string): Promise
                     }
                     // Bare alphanumeric transaction references (no URL) pass through as-is
                     if (/^[A-Z0-9]{8,25}$/i.test(qrData)) {
+                        return qrData;
+                    }
+                    // Official Bank of Abyssinia AES-encrypted Base64 receipt QR payload
+                    if (tryDecryptBoaQrPayload(qrData)) {
                         return qrData;
                     }
                 }

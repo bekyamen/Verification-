@@ -730,11 +730,41 @@ function switchRefSubMode(mode) {
 
 function selectManualProvider(p) {
   const upper = String(p || '').toUpperCase();
-  _manualProvider = ['CBE', 'TELEBIRR', 'AWASH'].includes(upper) ? upper : '';
+  _manualProvider = ['CBE', 'TELEBIRR', 'AWASH', 'BOA'].includes(upper) ? upper : '';
   haptic('selection');
   clearErrors(['vmanual-provider-err']);
   const sel = document.getElementById('vmanual-provider');
   if (sel && sel.value !== _manualProvider) sel.value = _manualProvider;
+
+  const refLabel = document.getElementById('vmanual-ref-label');
+  const refInput = document.getElementById('vmanual-ref');
+  const boaWrap = document.getElementById('vmanual-boa-suffix-wrap');
+  const amtLabel = document.getElementById('vmanual-amount-label');
+  if (boaWrap) boaWrap.style.display = _manualProvider === 'BOA' ? 'block' : 'none';
+  if (refLabel) {
+    refLabel.innerHTML =
+      _manualProvider === 'AWASH'
+        ? 'Awash Receipt Link (HTTPS) <span class="req">*</span>'
+        : _manualProvider === 'BOA'
+        ? 'BOA Reference or Slip Link <span class="req">*</span>'
+        : 'Transaction Reference <span class="req">*</span>';
+  }
+  if (refInput) {
+    refInput.placeholder =
+      _manualProvider === 'AWASH'
+        ? 'https://awashpay.awashbank.com:8225/-2KG6Z...'
+        : _manualProvider === 'BOA'
+        ? 'e.g. FT262597FRJ6 or https://cs.bankofabyssinia.com/...'
+        : _manualProvider === 'TELEBIRR'
+        ? 'e.g. DA83...'
+        : 'e.g. FT26286ZF0XC or DA83...';
+  }
+  if (amtLabel) {
+    amtLabel.innerHTML =
+      _manualProvider === 'AWASH' || _manualProvider === 'BOA'
+        ? 'Expected Amount (ETB) <span style="font-weight:400;text-transform:none;">(optional)</span>'
+        : 'Amount (ETB) <span class="req">*</span>';
+  }
 }
 
 function formatEtbAmount(num) {
@@ -818,6 +848,12 @@ function getProviderSvg(provider) {
   if (provider === 'CBE') {
     return `<svg width="24" height="24" viewBox="0 0 24 24" fill="none">
       <polygon points="12,3 14.7,9 21,9.5 16,13.8 17.5,20 12,16.8 6.5,20 8,13.8 3,9.5 9.3,9" fill="#f59e0b"/>
+    </svg>`;
+  }
+  if (provider === 'BOA') {
+    return `<svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+      <rect x="2" y="2" width="20" height="20" rx="6" fill="#1f1605" stroke="#eab308" stroke-width="1.6"/>
+      <circle cx="12" cy="12" r="4" fill="#facc15"/>
     </svg>`;
   }
   return `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#60a5fa" stroke-width="2.2">
@@ -1023,9 +1059,14 @@ function renderVerifyResult(result) {
     /wrong receiver|receiver account mismatch|receiver mismatch|not to your registered/i.test(result.message || '')
   );
 
+  const isNeedsInput = Boolean(
+    result.status === 'NEEDS_INPUT' || result.code === 'NEEDS_SENDER_SUFFIX'
+  );
+
   const isPendingUpstream = Boolean(
     !isSubscriptionExpired &&
     !isReceiptTooOld &&
+    !isNeedsInput &&
     (result.status === 'FAILED_UPSTREAM' || result.status === 'PENDING')
   );
 
@@ -1034,12 +1075,26 @@ function renderVerifyResult(result) {
     !isReceiptTooOld &&
     !isWrongReceiver &&
     !isPendingUpstream &&
+    !isNeedsInput &&
     (result.status === 'FAILED' || result.status === 'INVALID_RECEIPT' || result.status === 'UNKNOWN' ||
       /could not detect|unreadable|blurry|invalid format|cannot read|no text found/i.test(result.message || ''))
   );
 
   if (hint) {
     hint.style.display = isUnreadable ? 'block' : 'none';
+  }
+  const boaBox = document.getElementById('vresult-boa-suffix-box');
+  const boaRefEl = document.getElementById('vresult-boa-ref');
+  const boaInEl = document.getElementById('vresult-boa-suffix-input');
+  if (boaBox) {
+    const showBoaBox = isNeedsInput && Boolean(result.txnReference || result.reference);
+    boaBox.style.display = showBoaBox ? 'block' : 'none';
+    if (showBoaBox && boaRefEl) {
+      boaRefEl.textContent = result.txnReference || result.reference || '';
+    }
+    if (showBoaBox && boaInEl) {
+      boaInEl.value = '';
+    }
   }
 
   if (result.status === 'VERIFIED') {
@@ -1078,6 +1133,13 @@ function renderVerifyResult(result) {
     iconText = '⏱️';
     titleText = 'Receipt Expired / ጊዜው አልፏል';
     descText = result.message || 'This receipt is older than allowed limit (72 hours). Please request a recent receipt.';
+    haptic('warning');
+  } else if (isNeedsInput) {
+    borderCol = '#ff9f0a';
+    bgCol = 'rgba(255, 159, 10, 0.15)';
+    iconText = '✏️';
+    titleText = 'Last 5 Sender Digits Required';
+    descText = result.message || 'Enter the last 5 digits of the sender\'s BOA account to complete verification (no credit was deducted).';
     haptic('warning');
   } else if (isPendingUpstream) {
     borderCol = '#ff9f0a';
@@ -1186,6 +1248,23 @@ let _stagedClientProvider = null;
 
 function classifyClientQrPayload(raw) {
   const trimmed = String(raw || '').trim();
+  if (/awashpay\.awashbank\.com|awashbank/i.test(trimmed)) {
+    _stagedClientProvider = 'AWASH';
+    return 'Awash Bank QR detected — link will be verified directly.';
+  }
+  if (/cs\.bankofabyssinia\.com|bankofabyssinia/i.test(trimmed)) {
+    _stagedClientProvider = 'BOA';
+    return 'Bank of Abyssinia QR detected — link will be verified directly.';
+  }
+  if (
+    trimmed.length >= 64 &&
+    trimmed.length <= 512 &&
+    trimmed.length % 4 === 0 &&
+    /^[A-Za-z0-9+/]+={0,2}$/.test(trimmed)
+  ) {
+    _stagedClientProvider = 'BOA';
+    return 'Bank of Abyssinia receipt QR detected — tap Verify to check payment.';
+  }
   if (/cbe\.com\.et|apps\.cbe|mbreceipt|\bFT[A-Z0-9]{8,16}\b/i.test(trimmed)) {
     _stagedClientProvider = 'CBE';
     return 'CBE QR detected — reference will be taken from QR.';
@@ -1398,27 +1477,60 @@ async function submitVerifyManual() {
     haptic('error');
     return;
   }
-  if (provider !== 'AWASH' && (isNaN(amount) || amount <= 0)) {
+  const boaSuffix = (document.getElementById('vmanual-boa-suffix')?.value || '').replace(/\D/g, '').trim();
+  const isOptionalAmount = provider === 'AWASH' || provider === 'BOA';
+  if (!isOptionalAmount && (isNaN(amount) || amount <= 0)) {
     toast('Please enter a valid amount');
+    haptic('error');
+    return;
+  }
+  if (provider === 'BOA' && boaSuffix && boaSuffix.length !== 5) {
+    toast('Sender BOA suffix must be exactly 5 digits');
     haptic('error');
     return;
   }
 
   setLoading('vmanual-btn', true);
   const payload = { provider, txnReference };
+  if (provider === 'BOA' && boaSuffix.length === 5) {
+    payload.senderAccount = boaSuffix;
+  }
   if (!isNaN(amount) && amount > 0) {
-    if (provider === 'AWASH') payload.expectedAmount = amount;
+    if (isOptionalAmount) payload.expectedAmount = amount;
     else payload.amount = amount;
   }
   const { ok, data } = await api('POST', '/verify/manual', payload);
   setLoading('vmanual-btn', false);
 
   if (!ok) {
-    toast('❌ ' + (data.error || 'Verification failed'));
-    renderVerifyResult({ status: 'FAILED', message: data.error });
+    toast('❌ ' + (data.error || data.message || 'Verification failed'));
+    renderVerifyResult(data && data.status ? data : { status: 'FAILED', message: data.error || data.message });
     return;
   }
 
+  renderVerifyResult(data);
+}
+
+async function submitBoaResultSuffix() {
+  const ref = (document.getElementById('vresult-boa-ref')?.textContent || '').trim();
+  const suffix = (document.getElementById('vresult-boa-suffix-input')?.value || '').replace(/\D/g, '').trim();
+  if (!ref || suffix.length !== 5) {
+    toast('Enter the last 5 digits of the sender\'s BOA account');
+    haptic('error');
+    return;
+  }
+  setLoading('vresult-boa-submit-btn', true);
+  const { ok, data } = await api('POST', '/verify/manual', {
+    provider: 'BOA',
+    txnReference: ref,
+    senderAccount: suffix,
+  });
+  setLoading('vresult-boa-submit-btn', false);
+  if (!ok) {
+    toast('❌ ' + (data.error || data.message || 'BOA verification failed'));
+    renderVerifyResult(data && data.status ? data : { status: 'FAILED', message: data.error || data.message });
+    return;
+  }
   renderVerifyResult(data);
 }
 
@@ -1443,8 +1555,8 @@ async function submitVerifySms() {
   setLoading('vsms-btn', false);
 
   if (!ok) {
-    toast('❌ ' + (data.error || 'Verification failed'));
-    renderVerifyResult({ status: 'FAILED', message: data.error || data.message || 'Verification failed' });
+    toast('❌ ' + (data.error || data.message || 'Verification failed'));
+    renderVerifyResult(data && data.status ? data : { status: 'FAILED', message: data.error || data.message || 'Verification failed' });
     return;
   }
 
@@ -1483,27 +1595,34 @@ function renderAccounts() {
     return;
   }
 
-  // Group by bank (CBE and Telebirr prioritized)
-  const grouped = { CBE: [], TELEBIRR: [] };
+  // Group by bank (CBE, Telebirr, Awash, BOA prioritized)
+  const grouped = { CBE: [], TELEBIRR: [], AWASH: [], BOA: [] };
   for (const acc of _accounts) {
     const b = acc.bankName || 'CBE';
     if (!grouped[b]) grouped[b] = [];
     grouped[b].push(acc);
   }
 
+  const bankMetaMap = {
+    CBE: { icon: '🏦', label: 'Commercial Bank of Ethiopia (CBE)' },
+    TELEBIRR: { icon: '📱', label: 'Telebirr' },
+    AWASH: { icon: '🏦', label: 'Awash Bank (Beta)' },
+    BOA: { icon: '🏦', label: 'Bank of Abyssinia (BOA)' },
+  };
+
   let html = '';
   for (const [bank, list] of Object.entries(grouped)) {
     if (list.length === 0) continue;
-    const isCbe = bank === 'CBE';
-    const icon = isCbe ? '🏦' : '📱';
-    const label = isCbe ? 'Commercial Bank of Ethiopia (CBE)' : 'Telebirr';
+    const meta = bankMetaMap[bank] || { icon: '🏦', label: bank };
+    const icon = meta.icon;
+    const label = meta.label;
 
     html += `<div class="section-label">${icon} ${label} (${list.length})</div>`;
     html += `<div class="card">`;
     for (const a of list) {
       html += `
         <div class="card-row no-tap">
-          <div class="row-icon ${a.isActive ? 'green' : 'orange'}">${isCbe ? '🏦' : '📱'}</div>
+          <div class="row-icon ${a.isActive ? 'green' : 'orange'}">${icon}</div>
           <div class="row-body">
             <strong>${escHtml(a.accountHolderName)}</strong>
             <span>${escHtml(a.accountNumber)}</span>

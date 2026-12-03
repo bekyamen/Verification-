@@ -2,6 +2,7 @@ import { ProviderVerifier, VerificationRequest, ProviderVerificationResult } fro
 import {
   AbyssiniaFetchDeps,
   parseBoaReferenceAndSuffix,
+  tryDecryptBoaQrPayload,
   verifyAbyssinia,
 } from './verifyAbyssinia';
 import { isLikelyPersonOrBusinessName, receiptAccountMatchesRegistered } from './cbeVerifier';
@@ -54,6 +55,33 @@ export class BoaVerifier implements ProviderVerifier {
     }
 
     if (!suffix) {
+      // Uploaded BOA receipt image/PDF with a valid BOA QR code: decrypt QR payload so
+      // verification completes automatically without prompting for the 5th sender digit.
+      const qrData =
+        payload.receiptImageUrl === 'UPLOADED_FILE_PROOF' && payload.rawText
+          ? tryDecryptBoaQrPayload(payload.rawText)
+          : null;
+
+      if (qrData && qrData.reference === reference) {
+        logger.info(
+          `[BoaVerifier] Verifying BOA receipt via decoded QR ref=${qrData.reference} amount=${qrData.amount} receiver=${qrData.receiverAccount}`
+        );
+        return this.validateExtractedReceipt(
+          {
+            reference: qrData.reference,
+            amount: qrData.amount,
+            receiverAccount: qrData.receiverAccount,
+            receiver: qrData.receiverName,
+            payer: qrData.payerName,
+            payerAccount: qrData.payerAccount,
+            date: qrData.date,
+            transactionType: 'BOA Receipt QR',
+          },
+          payload,
+          registeredAccounts
+        );
+      }
+
       return {
         status: 'NEEDS_INPUT',
         code: 'NEEDS_SENDER_SUFFIX',
@@ -85,6 +113,41 @@ export class BoaVerifier implements ProviderVerifier {
       };
     }
 
+    return this.validateExtractedReceipt(
+      {
+        reference: res.reference || reference,
+        amount: res.amount,
+        receiverAccount: res.receiverAccount,
+        receiver: res.receiver,
+        payer: res.payer,
+        payerAccount: res.payerAccount,
+        date: res.date,
+        transactionType: res.transactionType,
+        serviceCharge: res.serviceCharge,
+        reason: res.reason,
+      },
+      payload,
+      registeredAccounts
+    );
+  }
+
+  private validateExtractedReceipt(
+    res: {
+      reference: string;
+      amount?: number;
+      receiverAccount?: string;
+      receiver?: string;
+      payer?: string;
+      payerAccount?: string;
+      date?: Date;
+      transactionType?: string;
+      serviceCharge?: number;
+      reason?: string | null;
+    },
+    payload: VerificationRequest,
+    registeredAccounts: NonNullable<VerificationRequest['registeredAccounts']>
+  ): ProviderVerificationResult {
+    const reference = res.reference;
     const receiverAccount = (res.receiverAccount ?? '').trim();
     const matchedAccount = receiverAccount
       ? registeredAccounts.find((acc) => receiptAccountMatchesRegistered(receiverAccount, acc.accountNumber))
@@ -102,7 +165,7 @@ export class BoaVerifier implements ProviderVerifier {
         status: 'WRONG_RECEIVER',
         code: 'WRONG_RECEIVER',
         amountExtracted: res.amount || 0,
-        reference: res.reference || reference,
+        reference,
         receiverAccount: receiverInfo,
         receiverName: res.receiver,
         payerName: res.payer,
@@ -133,7 +196,7 @@ export class BoaVerifier implements ProviderVerifier {
       receiverAccount: receiverAccount || undefined,
       receiverName: resolvedReceiverName,
       date: res.date || undefined,
-      reference: res.reference || reference,
+      reference,
       transactionType: res.transactionType,
       charge: res.serviceCharge !== undefined ? String(res.serviceCharge) : undefined,
       reason: res.reason ?? undefined,

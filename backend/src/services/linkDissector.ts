@@ -1,7 +1,7 @@
 import { Provider } from '@prisma/client';
 import { parseReceiptLink } from './receiptLink';
 import { extractAndValidateAwashUrl } from './verifyAwash';
-import { parseBoaReferenceAndSuffix, validateBoaReceiptUrl } from './verifyAbyssinia';
+import { parseBoaReferenceAndSuffix, tryDecryptBoaQrPayload, validateBoaReceiptUrl } from './verifyAbyssinia';
 
 export interface NormalizedPayload {
   provider: Provider;
@@ -183,7 +183,19 @@ export const dissectPayload = (input: string): NormalizedPayload => {
     return normalized as NormalizedPayload;
   }
   
-  // Bank of Abyssinia (BOA) URL embedded in surrounding text
+  // Bank of Abyssinia (BOA) AES-encrypted QR payload or URL embedded in text
+  const decodedBoaQr = tryDecryptBoaQrPayload(text);
+  if (decodedBoaQr) {
+    normalized.provider = 'BOA';
+    normalized.txnReference = decodedBoaQr.reference;
+    normalized.amount = decodedBoaQr.amount;
+    normalized.payerName = decodedBoaQr.payerName || undefined;
+    normalized.senderAccount = decodedBoaQr.payerAccount || undefined;
+    normalized.receivingAccount = decodedBoaQr.receiverAccount || undefined;
+    normalized.printedDate = decodedBoaQr.date;
+    return normalized as NormalizedPayload;
+  }
+
   const embeddedBoaUrlMatch = text.match(/https:\/\/cs\.bankofabyssinia\.com\/\S+/i);
   if (embeddedBoaUrlMatch) {
     const validBoa = validateBoaReceiptUrl(embeddedBoaUrlMatch[0]);

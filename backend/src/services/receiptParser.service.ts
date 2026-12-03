@@ -216,6 +216,13 @@ export function warmOcrWorkers(): void {
 export const warmOcr = () => initOcrScheduler().catch(() => undefined);
 
 export async function terminateOcrWorkers(): Promise<void> {
+  if (initPromise) {
+    try {
+      await initPromise;
+    } catch {
+      // Ignore init error during teardown
+    }
+  }
   if (scheduler) {
     try {
       await scheduler.terminate();

@@ -19,7 +19,7 @@ import { decodeReceiptQr } from './qrDecoder';
 import { dissectPayload } from './linkDissector';
 import { parseReceiptLink } from './receiptLink';
 import { extractAndValidateAwashUrl } from './verifyAwash';
-import { parseBoaReferenceAndSuffix, validateBoaReceiptUrl } from './verifyAbyssinia';
+import { parseBoaReferenceAndSuffix, tryDecryptBoaQrPayload, validateBoaReceiptUrl } from './verifyAbyssinia';
 import { processVerification } from './verification.service';
 import { verifyTelebirrReceiptWithPayProof } from './payproof.service';
 import { notifyAdminsOnCashierVerification } from './notification.service';
@@ -458,17 +458,17 @@ export async function quickDetectProvider(
   buffer: Buffer,
   mimetype: string
 ): Promise<'CBE' | 'TELEBIRR' | 'AWASH' | 'BOA' | 'UNKNOWN'> {
-  // 1. Check QR code if decodable (< 350ms)
+  // 1. Check QR code if decodable (< 550ms)
   try {
     const qr = await Promise.race([
       decodeReceiptQr(buffer, mimetype),
-      new Promise<null>((r) => setTimeout(() => r(null), 350)),
+      new Promise<null>((r) => setTimeout(() => r(null), 550)),
     ]);
     if (qr) {
       if (/awashpay\.awashbank\.com|awashbank|awash\s*bank/i.test(qr)) {
         return 'AWASH';
       }
-      if (/cs\.bankofabyssinia\.com|bankofabyssinia/i.test(qr)) {
+      if (/cs\.bankofabyssinia\.com|bankofabyssinia/i.test(qr) || tryDecryptBoaQrPayload(qr)) {
         return 'BOA';
       }
       if (/cbe\.com\.et|apps\.cbe|mbreceipt|\bFT[A-Z0-9]{8,16}\b/i.test(qr)) {
@@ -690,11 +690,13 @@ async function verifyBoaImageLocally(params: {
   onProgress?: (stage: 'reading' | 'checking_bank') => void;
 }): Promise<VerificationOutcome> {
   const combinedRawText = [params.qrValue, params.ocrText].filter(Boolean).join('\n');
+  const qrDecoded = params.qrValue ? tryDecryptBoaQrPayload(params.qrValue) : null;
   const qrParsed = params.qrValue ? parseBoaReferenceAndSuffix({ rawText: params.qrValue }) : null;
   const combinedParsed = parseBoaReferenceAndSuffix({ rawText: combinedRawText });
   const ocrFtMatch = params.ocrText.match(/\b(FT[A-Z0-9]{8,20})\b/i);
 
   const txnReference =
+    qrDecoded?.reference ||
     qrParsed?.reference ||
     combinedParsed.reference ||
     params.ocrTxnId ||
@@ -728,7 +730,7 @@ async function verifyBoaImageLocally(params: {
     txnReference,
     receiptUrl,
     senderAccount: senderSuffix,
-    amount: params.ocrAmount || normalized?.amount || undefined,
+    amount: params.ocrAmount || qrDecoded?.amount || normalized?.amount || undefined,
     expectedAmount: params.expectedAmount,
     rawText: combinedRawText,
     receiptImageUrl: 'UPLOADED_FILE_PROOF',
@@ -778,13 +780,29 @@ async function runImageVerificationInner(
 
   // ── Fast Path for BOA (100% Independent Local Logic, ZERO PayProof calls) ─────
   if (effectiveProvider === 'BOA') {
-    const [qrValue, ocrResult] = await Promise.all([
-      Promise.race([
-        decodeReceiptQr(buffer, mimetype).catch(() => null),
-        new Promise<null>((r) => setTimeout(() => r(null), 1200)),
-      ]),
-      parseFileBuffer(buffer, mimetype).catch(() => null),
+    const qrValue = await Promise.race([
+      decodeReceiptQr(buffer, mimetype).catch(() => null),
+      new Promise<null>((r) => setTimeout(() => r(null), 1200)),
     ]);
+
+    // If QR already gave us either a decrypted BOA receipt or a full BOA slip URL, verify immediately without starting OCR
+    const qrDecoded = qrValue ? tryDecryptBoaQrPayload(qrValue) : null;
+    const qrParsed = qrValue ? parseBoaReferenceAndSuffix({ rawText: qrValue }) : null;
+    if (qrDecoded || (qrParsed?.reference && qrParsed?.suffix)) {
+      return verifyBoaImageLocally({
+        branchId,
+        cashierId,
+        organizationId,
+        expectedAmount,
+        qrValue,
+        ocrText: '',
+        ocrTxnId: null,
+        ocrAmount: null,
+        onProgress,
+      });
+    }
+
+    const ocrResult = await parseFileBuffer(buffer, mimetype).catch(() => null);
     return verifyBoaImageLocally({
       branchId,
       cashierId,

@@ -1,4 +1,5 @@
 import axios, { AxiosError } from 'axios';
+import crypto from 'crypto';
 import https from 'https';
 import logger from '../utils/logger';
 import { VerifyResult } from './verifyCBE';
@@ -196,6 +197,77 @@ const toBoaNumber = (v: unknown): number | undefined => {
   }
   return undefined;
 };
+
+export interface BoaQrDecoded {
+  payerAccount: string;
+  payerName: string;
+  amount: number;
+  reference: string;
+  date?: Date;
+  receiverAccount: string;
+  receiverName: string;
+}
+
+const BOA_QR_PASSPHRASE = Buffer.from('ELqVy2g4pGWLUIKSa+1ijwpPy6eDxBFBLBPrJ24v/IA=', 'utf8');
+const BOA_QR_SALT = Buffer.from('salt', 'utf8');
+const BOA_QR_IV = Buffer.from('1234567890123456', 'utf8');
+const BOA_QR_AES_KEY = crypto.pbkdf2Sync(BOA_QR_PASSPHRASE, BOA_QR_SALT, 10_000, 32, 'sha1');
+
+function decryptSingleBoaQrToken(token: string): BoaQrDecoded | null {
+  const clean = token.trim();
+  if (clean.length < 48 || clean.length > 512 || clean.length % 4 !== 0) return null;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) return null;
+
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-cbc', BOA_QR_AES_KEY, BOA_QR_IV);
+    let decrypted = decipher.update(clean, 'base64', 'utf8');
+    decrypted += decipher.final('utf8');
+
+    const parts = decrypted.split(',').map((p) => p.trim());
+    if (parts.length < 7) return null;
+
+    const [payerAccount, payerName, rawAmount, rawRef, rawDate, receiverAccount, ...restName] = parts;
+    const receiverName = restName.join(', ').trim();
+    const reference = rawRef.toUpperCase();
+    const amount = toBoaNumber(rawAmount);
+    const receiverDigits = receiverAccount.replace(/\D/g, '');
+
+    if (!/^[A-Z0-9]{6,25}$/.test(reference)) return null;
+    if (amount === undefined || amount <= 0) return null;
+    if (receiverDigits.length < 6) return null;
+
+    return {
+      payerAccount,
+      payerName,
+      amount,
+      reference,
+      date: parseBoaDate(rawDate),
+      receiverAccount,
+      receiverName,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Decode & decrypt an official Bank of Abyssinia receipt QR payload (AES-256-CBC Base64).
+ * Decrypted CSV format: senderAccount,senderName,amount,reference,date,receiverAccount,receiverName
+ */
+export function tryDecryptBoaQrPayload(rawQrOrText: string): BoaQrDecoded | null {
+  if (!rawQrOrText || typeof rawQrOrText !== 'string') return null;
+
+  const direct = decryptSingleBoaQrToken(rawQrOrText);
+  if (direct) return direct;
+
+  const candidates = rawQrOrText.match(/[A-Za-z0-9+/]{48,}={0,2}/g);
+  if (!candidates) return null;
+  for (const cand of candidates) {
+    const decoded = decryptSingleBoaQrToken(cand);
+    if (decoded) return decoded;
+  }
+  return null;
+}
 
 /**
  * Verify Bank of Abyssinia transaction by fetching JSON data from BOA public slip API:
