@@ -418,7 +418,7 @@ export async function createPurchaseIntent(input: CreatePurchaseIntentInput) {
             kind: normalizedKind,
             targetCode: input.targetCode,
             billingCycleMonths: resolved.cycleMonths,
-            status: { in: ['OPEN', 'UNDERPAID'] },
+            status: 'OPEN',
             createdAt: { gte: intentReuseWindowStart },
           },
           orderBy: { createdAt: 'asc' },
@@ -961,39 +961,13 @@ async function _verifyAndApplyBillingPaymentImpl(
     };
   }
 
-  const cumulativePaidEtb = previousPaidEtb + evaluation.paidEtb;
-
-  // 8. Edge Case: Underpayment -> do NOT activate, persist UNDERPAID + PurchaseIntent shortfall
-  if (cumulativePaidEtb < requiredAmountEtb) {
-    const shortfallEtb = requiredAmountEtb - cumulativePaidEtb;
+  // Partial / split payments are disabled: payments below requiredAmountEtb are strictly rejected.
+  if (evaluation.paidEtb < requiredAmountEtb) {
+    const shortfallEtb = requiredAmountEtb - evaluation.paidEtb;
     try {
-      const underpaidResult = await prisma.$transaction(async (tx) => {
-        let intentId = intentRecord?.id as string | undefined;
-        if (intentId) {
-          await tx.purchaseIntent.update({
-            where: { id: intentId },
-            data: { paidAmountEtb: cumulativePaidEtb, status: 'UNDERPAID', updatedAt: now },
-          });
-        } else {
-          const createdIntent = await tx.purchaseIntent.create({
-            data: {
-              organizationId: input.organizationId,
-              userId: input.userId,
-              kind,
-              targetCode,
-              billingCycleMonths,
-              requiredAmountEtb,
-              paidAmountEtb: cumulativePaidEtb,
-              status: 'UNDERPAID',
-              createdAt: now,
-              updatedAt: now,
-            },
-          });
-          intentId = createdIntent.id;
-        }
-
-        const underpaidData = {
-          purchaseIntentId: intentId,
+      const rejectedResult = await prisma.$transaction(async (tx) => {
+        const rejectedData = {
+          purchaseIntentId: intentRecord?.id ?? null,
           purchaseStartedAt: purchaseStartedAt ?? null,
           kind,
           targetCode,
@@ -1003,22 +977,22 @@ async function _verifyAndApplyBillingPaymentImpl(
           provider: effectiveProvider,
           txnReference: cleanRef,
           receiverAccount: evaluation.receiverMasked,
-          status: 'UNDERPAID' as const,
-          verificationResult: 'UNDERPAID',
+          status: 'REJECTED' as const,
+          verificationResult: 'AMOUNT_MISMATCH',
           rawResponseSanitized: evaluation.rawSanitized,
-          rejectionReason: `Underpaid by ${shortfallEtb} ETB`,
+          rejectionReason: `Payment of ${evaluation.paidEtb} ETB is below the required ${requiredAmountEtb} ETB.`,
           updatedAt: now,
         };
         const payment = retryingPaymentId
           ? await tx.billingPayment.update({
               where: { id: retryingPaymentId },
-              data: underpaidData,
+              data: rejectedData,
             })
           : await tx.billingPayment.create({
               data: {
                 organizationId: input.organizationId,
                 userId: input.userId,
-                ...underpaidData,
+                ...rejectedData,
                 createdAt: now,
               },
             });
@@ -1027,13 +1001,13 @@ async function _verifyAndApplyBillingPaymentImpl(
           data: {
             actorUserId: input.userId,
             actorRole: 'USER',
-            action: 'PAYMENT_UNDERPAID',
+            action: 'PAYMENT_REJECTED_UNDERPAID',
             targetOrganizationId: input.organizationId,
             targetUserId: input.userId,
             metadata: {
               paymentId: payment.id,
-              purchaseIntentId: intentId,
-              paidEtb: cumulativePaidEtb,
+              purchaseIntentId: intentRecord?.id ?? null,
+              paidEtb: evaluation.paidEtb,
               requiredAmountEtb,
               shortfallEtb,
               provider: effectiveProvider,
@@ -1043,21 +1017,21 @@ async function _verifyAndApplyBillingPaymentImpl(
           },
         });
 
-        return { payment, intentId };
+        return { payment };
       });
 
       return {
         ok: false,
         statusCode: 400,
-        code: 'UNDERPAID',
-        paymentId: underpaidResult.payment.id,
-        purchaseIntentId: underpaidResult.intentId,
-        paidEtb: cumulativePaidEtb,
+        code: 'AMOUNT_MISMATCH',
+        paymentId: rejectedResult.payment.id,
+        purchaseIntentId: intentRecord?.id,
+        paidEtb: evaluation.paidEtb,
         requiredAmountEtb,
         shortfallEtb,
         switchedFromSelected: extracted.switchedFromSelected,
         fallbackNotice: extracted.fallbackNotice,
-        message: `Underpayment: verified ${cumulativePaidEtb} ETB out of ${requiredAmountEtb} ETB. Shortfall: ${shortfallEtb} ETB. Please pay the remaining ${shortfallEtb} ETB and submit the second reference, or contact admin for review.`,
+        message: `Payment rejected: received ${evaluation.paidEtb} ETB, which is below the required ${requiredAmountEtb} ETB for this package. Please pay the full amount (${requiredAmountEtb} ETB).`,
       };
     } catch (err: any) {
       if (isUniqueConstraintError(err)) {
@@ -1071,6 +1045,8 @@ async function _verifyAndApplyBillingPaymentImpl(
       throw err;
     }
   }
+
+  const cumulativePaidEtb = evaluation.paidEtb;
 
   // 9. Atomic & idempotent activation in ONE database transaction
   const overpaymentEtb = cumulativePaidEtb - requiredAmountEtb;
@@ -1345,36 +1321,30 @@ export async function runPendingPaymentsRetryJob(
       continue;
     }
 
-    const cumulativePaid = previousPaid + evaluation.paidEtb;
-    if (requiredAmountEtb > 0 && cumulativePaid < requiredAmountEtb) {
-      const shortfall = requiredAmountEtb - cumulativePaid;
-      await prisma.$transaction(async (tx) => {
-        if (intentRecord?.id) {
-          await tx.purchaseIntent.update({
-            where: { id: intentRecord.id },
-            data: { paidAmountEtb: cumulativePaid, status: 'UNDERPAID', updatedAt: now },
-          });
-        }
-        await tx.billingPayment.update({
-          where: { id: payment.id },
-          data: {
-            status: 'UNDERPAID',
-            amountEtb: evaluation.paidEtb,
-            receiverAccount: evaluation.receiverMasked,
-            verificationResult: 'UNDERPAID',
-            rawResponseSanitized: evaluation.rawSanitized,
-            rejectionReason: `Underpaid by ${shortfall} ETB`,
-            nextRetryAt: null,
-            updatedAt: now,
-          },
-        });
+    if (requiredAmountEtb > 0 && evaluation.paidEtb < requiredAmountEtb) {
+      const shortfall = requiredAmountEtb - evaluation.paidEtb;
+      await prisma.billingPayment.update({
+        where: { id: payment.id },
+        data: {
+          status: 'REJECTED',
+          amountEtb: evaluation.paidEtb,
+          receiverAccount: evaluation.receiverMasked,
+          verificationResult: 'AMOUNT_MISMATCH',
+          rawResponseSanitized: evaluation.rawSanitized,
+          rejectionReason: `Payment of ${evaluation.paidEtb} ETB is below the required ${requiredAmountEtb} ETB (${shortfall} ETB short).`,
+          nextRetryAt: null,
+          updatedAt: now,
+        },
       });
       await sendTelegramUserNotification(
         payment.userId,
-        `⚠️ <b>Partial Payment Verified</b>\nReference <code>${payment.txnReference}</code> verified <b>${evaluation.paidEtb} ETB</b>. Shortfall: <b>${shortfall} ETB</b>. Please pay the remaining amount and submit your second reference.`
+        `❌ <b>Payment Rejected</b>\nReference <code>${payment.txnReference}</code> (${provider}) verified <b>${evaluation.paidEtb} ETB</b>, which is below the required <b>${requiredAmountEtb} ETB</b>. Please pay the full package price.`
       );
+      rejected++;
       continue;
     }
+
+    const cumulativePaid = evaluation.paidEtb;
 
     const overpayment = Math.max(0, cumulativePaid - requiredAmountEtb);
     const balance = await prisma.$transaction(async (tx) => {

@@ -526,7 +526,7 @@ describe('Manual Payment Submission + Automatic Verification', () => {
     assert.equal(cancelledRes.code, 'INVALID_PAYMENT');
   });
 
-  it('handles underpayment across two references and logs overpayment for admin review', async () => {
+  it('strictly rejects payments below the selected package price and activates full payment (logging overpayment)', async () => {
     const t0 = new Date('2026-12-02T10:00:00Z');
     const orgId = 'org-split';
     const userId = 'usr-split';
@@ -540,8 +540,8 @@ describe('Manual Payment Submission + Automatic Verification', () => {
     assert.equal(intentRes.ok, true);
     if (!intentRes.ok) return;
 
-    // 1st payment: 150 ETB (100 ETB shortfall -> must NOT activate yet)
-    const partial = await verifyAndApplyBillingPayment({
+    // 1st payment: 150 ETB (< 250 ETB required -> must REJECT immediately, no partial credit/accumulation)
+    const rejectedUnder = await verifyAndApplyBillingPayment({
       organizationId: orgId,
       userId,
       provider: 'CBE',
@@ -555,12 +555,14 @@ describe('Manual Payment Submission + Automatic Verification', () => {
         date: new Date(t0.getTime() + 30_000),
       }),
     });
-    assert.equal(partial.ok, false);
-    assert.equal(partial.code, 'UNDERPAID');
-    assert.equal(partial.shortfallEtb, 100);
-    assert.equal(partial.paidEtb, 150);
+    assert.equal(rejectedUnder.ok, false);
+    assert.equal(rejectedUnder.statusCode, 400);
+    assert.equal(rejectedUnder.code, 'AMOUNT_MISMATCH');
+    assert.match(rejectedUnder.message || '', /below the required 250 ETB/i);
+    assert.equal(db.state.purchaseIntents.get(intentRes.intent.id)?.status, 'OPEN');
+    assert.equal(db.state.purchaseIntents.get(intentRes.intent.id)?.paidAmountEtb, 0);
 
-    // 2nd payment: 120 ETB -> cumulative 270 ETB (>= 250 required -> activates + logs 20 ETB overpayment)
+    // 2nd payment: 270 ETB (>= 250 required -> activates + logs 20 ETB overpayment)
     const completed = await verifyAndApplyBillingPayment({
       organizationId: orgId,
       userId,
@@ -570,7 +572,7 @@ describe('Manual Payment Submission + Automatic Verification', () => {
       now: new Date(t0.getTime() + 120_000),
       verifierFn: async () => ({
         status: 'VERIFIED',
-        amountExtracted: 120,
+        amountExtracted: 270,
         receiverAccount: '2519****3344',
         date: new Date(t0.getTime() + 90_000),
       }),

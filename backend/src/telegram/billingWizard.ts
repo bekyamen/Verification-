@@ -111,16 +111,7 @@ function formatPaymentOutcomeHtml(res: any, targetCode: string): string {
     );
   }
 
-  if (res.code === 'UNDERPAID') {
-    return (
-      `⚠️ <b>Partial Payment Verified (${res.paidEtb ?? 0} / ${res.requiredAmountEtb ?? 0} ETB)</b>\n` +
-      `Shortfall remaining: <b>${res.shortfallEtb ?? 0} ETB</b>\n` +
-      `Please pay the remaining <b>${res.shortfallEtb ?? 0} ETB</b> to the same receiving account and send your second confirmation SMS or reference here (or contact an admin for review).` +
-      `${noticeLine}`
-    );
-  }
-
-  return `❌ <b>Payment Could Not Be Verified</b>\n${escapeHtml(res.message || res.error || 'Unknown error')}${noticeLine}`;
+  return `❌ <b>Payment Rejected</b>\n${escapeHtml(res.message || res.error || 'Payment could not be verified.')}${noticeLine}`;
 }
 
 /**
@@ -507,7 +498,6 @@ export async function handlePendingBillingProofText(ctx: Context): Promise<boole
   if (res.ok) {
     pendingProofByChat.delete(chatId);
   }
-  // Note: for UNDERPAID or PAYMENT_PENDING we keep or update session cleanly; for UNDERPAID user can reply with 2nd ref immediately!
   await ctx.reply(formatPaymentOutcomeHtml(res, session.targetCode), { parse_mode: 'HTML' });
   return true;
 }
