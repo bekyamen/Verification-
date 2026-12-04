@@ -1,6 +1,7 @@
 import '../src/polyfills';
 import fs from 'fs';
 import path from 'path';
+import axios from 'axios';
 import { describe, it, beforeEach, afterEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import prisma from '../src/utils/prisma';
@@ -667,7 +668,7 @@ describe('Awash Bank Receipt Verification', () => {
     assert.ok(!msg.includes('undefined'));
   });
 
-  it('detects Awash screenshots independently and NEVER routes Awash uploads to PayProof', async () => {
+  it('routes Awash image uploads through PayProof when configured while keeping CBE/BOA strictly off PayProof and falling back locally when PayProof is unset', async () => {
     const sampleOcr =
       'AwashBank Transfer successful Transaction Date 2026-08-11 13:49:37 Transaction Type Send To Bank Amount 100,000 ETB Charge 6.00 ETB VAT 0.90 ETB EDRRF Contribution 0.30 ETB Sender Account 01347******4600/BANK Sender Name YORDANOS LULU KIBRET Receiver Account 01320******500 Receiver Name TIGIST GETACHEW ALI Transaction ID 260811134936338 Thank you for using AwashBirr Pro';
     const parsedOcr = parseRawText(sampleOcr);
@@ -677,19 +678,23 @@ describe('Awash Bank Receipt Verification', () => {
 
     const prevKey = process.env.PAYPROOF_API_KEY;
     const prevSecret = process.env.PAYPROOF_SECRET_KEY;
-    process.env.PAYPROOF_API_KEY = 'dummy-key';
-    process.env.PAYPROOF_SECRET_KEY = 'dummy-secret';
+    const origPost = axios.post;
+    const origGet = axios.get;
+
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const sharp = require('sharp');
+    const blankImg = await sharp({
+      create: { width: 120, height: 60, channels: 3, background: { r: 255, g: 255, b: 255 } },
+    })
+      .jpeg()
+      .toBuffer();
 
     try {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const sharp = require('sharp');
-      const blankImg = await sharp({
-        create: { width: 120, height: 60, channels: 3, background: { r: 255, g: 255, b: 255 } },
-      })
-        .jpeg()
-        .toBuffer();
+      // 1. Without PayProof keys, Awash local path returns 422 UNVERIFIABLE when screenshot lacks link
+      delete process.env.PAYPROOF_API_KEY;
+      delete process.env.PAYPROOF_SECRET_KEY;
 
-      const outcome = await runImageVerification({
+      const offlineOutcome = await runImageVerification({
         buffer: blankImg,
         mimetype: 'image/jpeg',
         branchId: 'br-awash-1',
@@ -697,29 +702,83 @@ describe('Awash Bank Receipt Verification', () => {
         organizationId: 'org-awash-1',
         provider: 'AWASH',
       });
-      // Fast local AWASH path never calls PayProof; returns clear 422 UNVERIFIABLE and charges 0 credits
-      assert.equal(outcome.status, 422);
-      assert.equal(outcome.result.provider, 'AWASH');
-      assert.equal(outcome.result.awashResult, 'UNVERIFIABLE');
-      assert.equal(db.state.subscriptions.get('org-awash-1')?.usedInPeriod, 0);
+      assert.equal(offlineOutcome.status, 422);
+      assert.equal(offlineOutcome.result.provider, 'AWASH');
+      assert.equal(offlineOutcome.result.awashResult, 'UNVERIFIABLE');
 
-      // Also verify auto-detection on real Awash screenshot (when present) NEVER calls PayProof
-      const realAwashScreenshot =
-        '/home/ma/.gemini/antigravity/brain/0eb8d20f-3331-497c-b2a4-776cfd10c7e1/.user_uploaded/media_1796242549086_5609dbf7.jpg';
-      if (fs.existsSync(realAwashScreenshot)) {
-        const autoOutcome = await runImageVerification({
-          buffer: fs.readFileSync(realAwashScreenshot),
-          mimetype: 'image/jpeg',
-          branchId: 'br-awash-1',
-          cashierId: 'c1',
-          organizationId: 'org-awash-1',
-        });
-        assert.equal(autoOutcome.status, 422);
-        assert.equal(autoOutcome.result.provider, 'AWASH');
-        assert.equal(autoOutcome.result.awashResult, 'UNVERIFIABLE');
-        assert.equal(db.state.subscriptions.get('org-awash-1')?.usedInPeriod, 0);
-      }
+      // 2. With PayProof keys set, Awash image routes to PayProof (just like Telebirr), while CBE/BOA never call PayProof
+      process.env.PAYPROOF_API_KEY = 'dummy-key';
+      process.env.PAYPROOF_SECRET_KEY = 'dummy-secret';
+
+      let ppCalls = 0;
+      (axios as any).post = async () => {
+        ppCalls++;
+        return {
+          status: 201,
+          headers: { 'x-request-id': 'req-awash-up' },
+          data: { id: 253, status: 'PENDING' },
+        };
+      };
+      (axios as any).get = async () => ({
+        status: 200,
+        headers: { 'x-request-id': 'req-awash-poll' },
+        data: {
+          id: 253,
+          status: 'VERIFIED',
+          bank_name: 'AWASH',
+          reference_number: '260811134936338',
+          amount: '100000',
+          service_fee: '6.9',
+          to_account: '01320******500',
+          to_name: 'TIGIST GETACHEW ALI',
+          from_name: 'YORDANOS LULU KIBRET',
+          transaction_date: '2026-08-11T10:49:37Z',
+          step1_link_verified: true,
+          pdf_link_data: {
+            settled_amount: '100000',
+            reference_number: '260811134936338',
+            to_account: '01320******500',
+            to_name: 'TIGIST GETACHEW ALI',
+          },
+        },
+      });
+
+      const ppOutcome = await runImageVerification({
+        buffer: blankImg,
+        mimetype: 'image/jpeg',
+        branchId: 'br-awash-1',
+        cashierId: 'c1',
+        organizationId: 'org-awash-1',
+        provider: 'AWASH',
+      });
+      assert.equal(ppCalls, 1);
+      assert.equal(ppOutcome.status, 200);
+      assert.equal(ppOutcome.result.status, 'VERIFIED');
+      assert.equal(ppOutcome.result.provider, 'AWASH');
+      assert.equal(ppOutcome.result.amount, 100000);
+
+      // 3. CBE and BOA MUST NEVER call PayProof
+      const callsBeforeLocal = ppCalls;
+      await runImageVerification({
+        buffer: blankImg,
+        mimetype: 'image/jpeg',
+        branchId: 'br-awash-1',
+        cashierId: 'c1',
+        organizationId: 'org-awash-1',
+        provider: 'CBE',
+      });
+      await runImageVerification({
+        buffer: blankImg,
+        mimetype: 'image/jpeg',
+        branchId: 'br-awash-1',
+        cashierId: 'c1',
+        organizationId: 'org-awash-1',
+        provider: 'BOA',
+      });
+      assert.equal(ppCalls, callsBeforeLocal);
     } finally {
+      (axios as any).post = origPost;
+      (axios as any).get = origGet;
       if (prevKey === undefined) delete process.env.PAYPROOF_API_KEY;
       else process.env.PAYPROOF_API_KEY = prevKey;
       if (prevSecret === undefined) delete process.env.PAYPROOF_SECRET_KEY;

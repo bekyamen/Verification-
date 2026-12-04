@@ -80,12 +80,14 @@ export interface PayProofVerificationData {
   [key: string]: any;
 }
 
+export type PayProofProvider = 'TELEBIRR' | 'AWASH';
+
 export interface PayProofVerificationResult {
   success: boolean;
   verified: boolean;
   status: 'VERIFIED' | 'AMOUNT_MISMATCH' | 'INVALID_RECEIPT' | 'FAILED_UPSTREAM' | 'WRONG_RECEIVER' | 'FLAGGED_DUPLICATE' | 'ACCOUNT_NOT_REGISTERED';
   code?: string;
-  provider: 'TELEBIRR';
+  provider: PayProofProvider;
   reference: string;
   txnReference: string;
   amount: number; // Credited / settled amount in ETB
@@ -109,11 +111,14 @@ export interface PayProofVerificationResult {
 export interface RegisteredAccountItem {
   accountNumber: string;
   accountHolderName: string;
+  bankName?: string;
 }
 
 export interface VerifyPayProofOptions {
   expectedAmount?: number;
   registeredAccounts?: RegisteredAccountItem[];
+  allowedProviders?: PayProofProvider[];
+  expectedProvider?: PayProofProvider;
   maxAgeHours?: number;
   timeoutMs?: number;
   pollIntervalMs?: number;
@@ -306,12 +311,10 @@ export async function pollPayProofVerification(
       }
 
       // ── FAST SHORT-CIRCUIT ───────────────────────────────────────────────
-      // If Step 1 link verification is complete, or if duplicate is flagged,
-      // or if official Ethio Telecom portal data (pdf_link_data / step1_link_data)
-      // has arrived, return immediately! Do not wait 25s for background AI OCR.
+      // Wait until Step 1 link verification / official portal data arrives (not
+      // merely is_duplicate during background link_fetching).
       const hasOfficialPortalData = Boolean(
         verification.step1_link_verified === true ||
-        verification.is_duplicate === true ||
         (verification.pdf_link_data?.reference_number && verification.pdf_link_data?.settled_amount) ||
         (verification.step1_link_data?.reference_number && verification.step1_link_data?.settled_amount) ||
         verification.ai_extracted_data?.step1_link_verification?.status?.toLowerCase() === 'verified'
@@ -334,23 +337,73 @@ export async function pollPayProofVerification(
   throw new Error(`Verification timed out after ${Math.round(timeoutMs / 1000)} seconds. Upstream PayProof engine still processing.`);
 }
 
+function awashAccountMatches(maskedReceipt: string, storedAccount: string): boolean {
+  if (!maskedReceipt || !storedAccount) return false;
+  const masked = maskedReceipt.trim().replace(/\s+/g, '').replace(/\/[A-Za-z]+$/, '');
+  const stored = storedAccount.trim().replace(/\s+/g, '').replace(/[^0-9*]/g, '');
+  if (!masked || !stored) return false;
+
+  if (!masked.includes('*')) {
+    return masked.replace(/[^0-9]/g, '') === stored;
+  }
+
+  const firstStar = masked.indexOf('*');
+  const lastStar = masked.lastIndexOf('*');
+  const prefix = masked.slice(0, firstStar);
+  const suffix = masked.slice(lastStar + 1);
+  if (!prefix || !suffix) return false;
+  if (!/^\d+$/.test(prefix) || !/^\d+$/.test(suffix)) return false;
+  if (masked.length !== stored.length) return false;
+
+  return stored.startsWith(prefix) && stored.endsWith(suffix);
+}
+
+function awashNamesMatch(receiptName: string, storedHolderName: string): boolean {
+  const tokenize = (input: string): string[] =>
+    (input || '')
+      .toUpperCase()
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+      .split(/\s+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+
+  const a = tokenize(receiptName);
+  const b = tokenize(storedHolderName);
+  if (a.length === 0 || b.length === 0) return false;
+
+  const setA = new Set(a);
+  const setB = new Set(b);
+  if (setA.size === 1 || setB.size === 1) {
+    return setA.size === 1 && setB.size === 1 && a[0] === b[0];
+  }
+  const [smaller, larger] = setA.size <= setB.size ? [setA, setB] : [setB, setA];
+  for (const tok of smaller) {
+    if (!larger.has(tok)) return false;
+  }
+  return true;
+}
+
 /**
- * Parse and validate Telebirr payment data according to business rules:
- * 1. Scope: Reject non-Telebirr receipts immediately.
- * 2. Amount Trap: Read settled_amount, not top-level amount (debited total). Compare in integer cents.
- * 3. Time Trap: Validate freshness using UTC transaction_date.
- * 4. Receiver Matching: Verify masked phone or official beneficiary name against registered accounts.
+ * Parse and validate PayProof payment data for supported providers (TELEBIRR and AWASH).
+ * CBE and BOA are strictly rejected here and never integrate with PayProof.
  */
-export function validateAndParseTelebirrData(
+export function validateAndParsePayProofData(
   data: PayProofVerificationData,
   options?: {
     expectedAmount?: number;
     registeredAccounts?: RegisteredAccountItem[];
+    allowedProviders?: PayProofProvider[];
+    expectedProvider?: PayProofProvider;
     maxAgeHours?: number;
     requestId?: string;
   }
 ): PayProofVerificationResult {
   const reqId = options?.requestId;
+  const allowedProviders: PayProofProvider[] = options?.allowedProviders?.length
+    ? options.allowedProviders
+    : options?.expectedProvider
+    ? [options.expectedProvider]
+    : ['TELEBIRR', 'AWASH'];
 
   // ── Helper: Safe numeric parser for string or number values ─────────────────
   const parseNumeric = (val: any): number | undefined => {
@@ -366,7 +419,7 @@ export function validateAndParseTelebirrData(
     return undefined;
   };
 
-  // ── 1. Bank Scope Check: TELEBIRR ONLY ──────────────────────────────────────
+  // ── 1. Bank Scope Check: TELEBIRR & AWASH ONLY (never CBE or BOA) ───────────
   const rawBank = (
     data.bank_name ||
     data.bank ||
@@ -376,48 +429,85 @@ export function validateAndParseTelebirrData(
     ''
   ).toUpperCase();
 
-  const isTelebirr = rawBank.includes('TELEBIRR') || rawBank.includes('ETHIO') || rawBank === '';
-  if (!isTelebirr && rawBank.length > 0) {
-    logger.warn(`[PayProof] Non-Telebirr bank detected: "${rawBank}". Rejecting non-Telebirr receipt.`);
+  const linkUrlLower = (
+    data.step1_link_url ||
+    data.pdf_link_data?.receipt_url ||
+    data.step1_link_data?.receipt_url ||
+    data.ai_extracted_data?.step1_link_verification?.url ||
+    ''
+  ).toLowerCase();
+
+  const isExcludedLocalBank = /\b(?:CBE|BOA)\b|COMMERCIAL\s*BANK|ABYSSINIA|DASHEN|ZEMEN|M-?PESA|SIINQEE/i.test(rawBank);
+
+  let detectedProvider: PayProofProvider | null = null;
+  if (!isExcludedLocalBank) {
+    if (rawBank.includes('AWASH') || linkUrlLower.includes('awashpay.awashbank.com')) {
+      detectedProvider = 'AWASH';
+    } else if (
+      rawBank.includes('TELEBIRR') ||
+      rawBank.includes('ETHIO TELECOM') ||
+      rawBank.includes('ETHIOTELECOM') ||
+      linkUrlLower.includes('ethiotelecom.et')
+    ) {
+      detectedProvider = 'TELEBIRR';
+    } else if (rawBank === '') {
+      detectedProvider = options?.expectedProvider ?? allowedProviders[0] ?? 'TELEBIRR';
+    }
+  }
+
+  if (!detectedProvider || !allowedProviders.includes(detectedProvider)) {
+    const fallbackProvider: PayProofProvider = options?.expectedProvider ?? allowedProviders[0] ?? 'TELEBIRR';
+    const scopeMsg =
+      allowedProviders.length === 1 && allowedProviders[0] === 'TELEBIRR'
+        ? `Unsupported bank: Only Telebirr receipts are supported by this service. The uploaded receipt is from "${rawBank || 'UNKNOWN'}".`
+        : `Unsupported bank "${rawBank || 'UNKNOWN'}": only ${allowedProviders.join(' / ')} receipts are supported by PayProof.`;
+    logger.warn(`[PayProof] Rejected bank "${rawBank}" (allowed: ${allowedProviders.join(', ')})`);
     return {
       success: false,
       verified: false,
       status: 'INVALID_RECEIPT',
       code: 'UNSUPPORTED_BANK',
-      provider: 'TELEBIRR',
+      provider: fallbackProvider,
       reference: data.reference_number || '',
       txnReference: data.reference_number || '',
       amount: 0,
       settledAmount: 0,
       currency: 'ETB',
-      message: `Unsupported bank: Only Telebirr receipts are supported by this service. The uploaded receipt is from "${rawBank}".`,
+      message: scopeMsg,
       requestId: reqId,
       raw: data,
     };
   }
 
-  // ── 2. Check if Ethio Telecom verified the receipt ──────────────────────────
-  // PayProof sets its company status to FAILED when an account is not configured in
-  // PayProof dashboard (admin_note: ACCOUNT_NOT_CONFIGURED), even though the receipt
-  // was 100% verified on Ethio Telecom portal (step1_link_verification.status = "verified").
-  const isUpstreamReceiptVerified =
-    data.status?.toUpperCase() === 'VERIFIED' ||
+  // ── 2. Check if upstream bank/portal verified the receipt ───────────────────
+  // PayProof sets its company status to FAILED when an account is not configured or already
+  // seen on another demo tenant, even though the official portal verified the receipt.
+  const hasOfficialPortalVerification =
     data.ai_extracted_data?.step1_link_verification?.status?.toLowerCase() === 'verified' ||
     data.step1_link_verified === true ||
-    data.is_duplicate === true ||
-    (typeof data.admin_note === 'string' && (data.admin_note.includes('ACCOUNT_NOT_CONFIGURED') || data.admin_note.includes('DUPLICATE'))) ||
     (parseNumeric(data.pdf_link_data?.settled_amount) !== undefined && Boolean(data.pdf_link_data?.reference_number)) ||
     (parseNumeric(data.step1_link_data?.settled_amount) !== undefined && Boolean(data.step1_link_data?.reference_number));
 
+  const isUpstreamReceiptVerified =
+    data.status?.toUpperCase() === 'VERIFIED' ||
+    hasOfficialPortalVerification ||
+    (detectedProvider === 'TELEBIRR' &&
+      (data.is_duplicate === true ||
+        (typeof data.admin_note === 'string' &&
+          (data.admin_note.includes('ACCOUNT_NOT_CONFIGURED') || data.admin_note.includes('DUPLICATE')))));
+
   const statusUpper = (data.status || '').toUpperCase();
   if ((statusUpper === 'FAILED' || statusUpper === 'REJECTED') && !isUpstreamReceiptVerified) {
-    const reason = data.failure_reason || data.message || `Telebirr receipt verification ${statusUpper.toLowerCase()}.`;
+    const reason =
+      data.failure_reason ||
+      data.message ||
+      `${detectedProvider === 'AWASH' ? 'Awash Bank' : 'Telebirr'} receipt verification ${statusUpper.toLowerCase()}.`;
     return {
       success: false,
       verified: false,
       status: 'INVALID_RECEIPT',
       code: statusUpper,
-      provider: 'TELEBIRR',
+      provider: detectedProvider,
       reference: data.reference_number || '',
       txnReference: data.reference_number || '',
       amount: 0,
@@ -431,7 +521,7 @@ export function validateAndParseTelebirrData(
 
   if (statusUpper === 'FAILED' && isUpstreamReceiptVerified) {
     logger.info(
-      '[PayProof] Upstream Ethio Telecom confirmed payment. Proceeding with tenant business matching in CheckFlow ET...'
+      `[PayProof] Upstream ${detectedProvider} portal confirmed payment. Proceeding with tenant business matching in CheckFlow ET...`
     );
   }
 
@@ -493,8 +583,10 @@ export function validateAndParseTelebirrData(
   const receiverName = getFirstNonEmpty(
     data.to_name,
     data.pdf_link_data?.to_name,
+    data.pdf_link_data?.recipient_name,
     data.link_receipt_data?.credited_party_name,
     data.step1_link_data?.to_name,
+    data.step1_link_data?.recipient_name,
     data.ai_extracted_data?.to_name
   );
 
@@ -518,9 +610,20 @@ export function validateAndParseTelebirrData(
   let txDate: Date | undefined;
   if (data.transaction_date) {
     txDate = new Date(data.transaction_date);
+  } else if (data.pdf_link_data?.transaction_date) {
+    const rawPdfTx = String(data.pdf_link_data.transaction_date).trim();
+    const ymdMatch = rawPdfTx.match(/(\d{4})-(\d{2})-(\d{2})[\sT](\d{2}):(\d{2}):(\d{2})/);
+    if (ymdMatch) {
+      const [, yyyy, mm, dd, hh, min, ss] = ymdMatch;
+      const eatDate = new Date(`${yyyy}-${mm}-${dd}T${hh}:${min}:${ss}+03:00`);
+      if (!isNaN(eatDate.getTime())) txDate = eatDate;
+    } else {
+      const d = new Date(rawPdfTx);
+      if (!isNaN(d.getTime())) txDate = d;
+    }
   } else if (data.pdf_link_data?.date) {
     // EAT format e.g. "08-10-2026 19:59:43" (DD-MM-YYYY HH:mm:ss)
-    const match = data.pdf_link_data.date.match(/(\d{2})-(\d{2})-(\d{4})\s+(\d{2}):(\d{2}):(\d{2})/);
+    const match = String(data.pdf_link_data.date).match(/(\d{2})-(\d{2})-(\d{4})\s+(\d{2}):(\d{2}):(\d{2})/);
     if (match) {
       const [, dd, mm, yyyy, hh, min, ss] = match;
       // Convert EAT (UTC+3) to UTC ISO
@@ -529,19 +632,21 @@ export function validateAndParseTelebirrData(
     }
   }
 
+  const providerLabel = detectedProvider === 'AWASH' ? 'Awash Bank' : 'Telebirr';
+
   const envAge = process.env.RECEIPT_MAX_AGE_HOURS;
   const maxAgeHours = options?.maxAgeHours ?? (envAge !== undefined ? Number(envAge) : 0);
   if (maxAgeHours > 0 && txDate && !isNaN(txDate.getTime())) {
     const ageMs = Date.now() - txDate.getTime();
     const maxAgeMs = maxAgeHours * 60 * 60 * 1000;
     if (ageMs > maxAgeMs) {
-      logger.warn(`[PayProof] Telebirr receipt is older than max allowed age (${maxAgeHours}h): ${txDate.toISOString()}`);
+      logger.warn(`[PayProof] ${providerLabel} receipt is older than max allowed age (${maxAgeHours}h): ${txDate.toISOString()}`);
       return {
         success: false,
         verified: false,
         status: 'INVALID_RECEIPT',
         code: 'RECEIPT_TOO_OLD',
-        provider: 'TELEBIRR',
+        provider: detectedProvider,
         reference,
         txnReference: reference,
         amount: settledAmount,
@@ -571,7 +676,7 @@ export function validateAndParseTelebirrData(
         verified: false,
         status: 'AMOUNT_MISMATCH',
         code: 'AMOUNT_MISMATCH',
-        provider: 'TELEBIRR',
+        provider: detectedProvider,
         reference,
         txnReference: reference,
         amount: settledAmount,
@@ -584,7 +689,7 @@ export function validateAndParseTelebirrData(
         receiverName,
         receiverAccount,
         transactionDate: txDate,
-        message: `Amount mismatch: expected ${options.expectedAmount} ETB, but Telebirr credited amount is ${settledAmount} ETB (total paid: ${totalDebitedAmount} ETB, fee: ${serviceFee} ETB).`,
+        message: `Amount mismatch: expected ${options.expectedAmount} ETB, but ${providerLabel} credited amount is ${settledAmount} ETB (total paid: ${totalDebitedAmount} ETB, fee: ${serviceFee} ETB).`,
         requestId: reqId,
         raw: data,
       };
@@ -596,28 +701,42 @@ export function validateAndParseTelebirrData(
   let matched = false;
 
   if (registeredAccounts !== undefined) {
-    // A. Check phone matching (handles masked numbers like 2519****1087)
-    if (registeredAccounts.length > 0 && receiverAccount) {
-      matched = registeredAccounts.some((acc) => phonesMatch(receiverAccount, acc.accountNumber));
-    }
+    const providerAccounts = registeredAccounts.filter(
+      (acc) => !acc.bankName || acc.bankName.toUpperCase() === detectedProvider
+    );
 
-    // B. Check official beneficiary name matching
-    if (registeredAccounts.length > 0 && !matched && receiverName) {
-      const rUpper = receiverName.toUpperCase();
-      const rWords = rUpper.split(/\s+/).filter((w) => w.length > 2);
+    if (detectedProvider === 'AWASH') {
+      if (providerAccounts.length > 0 && receiverAccount) {
+        matched = providerAccounts.some((acc) => awashAccountMatches(receiverAccount, acc.accountNumber));
+      }
+      if (providerAccounts.length > 0 && !matched && !receiverAccount && receiverName) {
+        matched = providerAccounts.some((acc) => acc.accountHolderName && awashNamesMatch(receiverName, acc.accountHolderName));
+      }
+    } else {
+      // TELEBIRR: check phone matching (handles masked numbers like 2519****1087)
+      if (providerAccounts.length > 0 && receiverAccount) {
+        matched = providerAccounts.some((acc) => phonesMatch(receiverAccount, acc.accountNumber));
+      }
 
-      matched = registeredAccounts.some((acc) => {
-        if (!acc.accountHolderName) return false;
-        const aUpper = acc.accountHolderName.toUpperCase();
-        const aWords = aUpper.split(/\s+/).filter((w) => w.length > 2);
-        return rWords.some((w) => aWords.includes(w)) || aWords.some((w) => rWords.includes(w));
-      });
+      // Check official beneficiary name matching
+      if (providerAccounts.length > 0 && !matched && receiverName) {
+        const rUpper = receiverName.toUpperCase();
+        const rWords = rUpper.split(/\s+/).filter((w) => w.length > 2);
+
+        matched = providerAccounts.some((acc) => {
+          if (!acc.accountHolderName) return false;
+          const aUpper = acc.accountHolderName.toUpperCase();
+          const aWords = aUpper.split(/\s+/).filter((w) => w.length > 2);
+          return rWords.some((w) => aWords.includes(w)) || aWords.some((w) => rWords.includes(w));
+        });
+      }
     }
 
     if (!matched) {
       const cleanAmt = !isNaN(settledAmount) ? settledAmount.toFixed(2) : '0.00';
       const recName =
         (data.pdf_link_data?.to_name || '') ||
+        (data.pdf_link_data?.recipient_name || '') ||
         (data.link_receipt_data?.credited_party_name || '') ||
         receiverName ||
         (data.to_name || '');
@@ -626,10 +745,10 @@ export function validateAndParseTelebirrData(
         (data.to_account || (data.pdf_link_data?.to_account || '')) ||
         (data.link_receipt_data?.credited_party_account_no || '');
 
-      const accountMsg = `Payment of ETB ${cleanAmt} to "${recName}"${recAcc ? ` (${recAcc})` : ''} at TELEBIRR is not registered to your company. If this account is yours, add it in Accounts so future receipts can verify.`;
+      const accountMsg = `Payment of ETB ${cleanAmt} to "${recName}"${recAcc ? ` (${recAcc})` : ''} at ${detectedProvider} is not registered to your company. If this account is yours, add it in Accounts so future receipts can verify.`;
 
       logger.warn(
-        `[PayProof] Account not registered: Payment was sent to ${recAcc || 'unknown'} (${recName || 'unknown'}), not registered to company`
+        `[PayProof] Account not registered: ${detectedProvider} payment was sent to ${recAcc || 'unknown'} (${recName || 'unknown'}), not registered to company`
       );
 
       return {
@@ -637,7 +756,7 @@ export function validateAndParseTelebirrData(
         verified: false,
         status: 'ACCOUNT_NOT_REGISTERED',
         code: 'ACCOUNT_NOT_REGISTERED',
-        provider: 'TELEBIRR',
+        provider: detectedProvider,
         reference,
         txnReference: reference,
         amount: settledAmount,
@@ -663,7 +782,7 @@ export function validateAndParseTelebirrData(
     success: true,
     verified: true,
     status: 'VERIFIED',
-    provider: 'TELEBIRR',
+    provider: detectedProvider,
     reference,
     txnReference: reference,
     amount: settledAmount,
@@ -677,29 +796,51 @@ export function validateAndParseTelebirrData(
     to_name: data.to_name || receiverName,
     receiverAccount,
     transactionDate: txDate,
-    message: `Payment of ${settledAmount} ETB verified successfully via Telebirr.`,
+    message: `Payment of ${settledAmount} ETB verified successfully via ${providerLabel}.`,
     requestId: reqId,
     raw: data,
   };
 }
 
 /**
- * End-to-end Telebirr verification pipeline:
+ * Parse and validate Telebirr payment data strictly (defaults to TELEBIRR scope).
+ */
+export function validateAndParseTelebirrData(
+  data: PayProofVerificationData,
+  options?: {
+    expectedAmount?: number;
+    registeredAccounts?: RegisteredAccountItem[];
+    allowedProviders?: PayProofProvider[];
+    expectedProvider?: PayProofProvider;
+    maxAgeHours?: number;
+    requestId?: string;
+  }
+): PayProofVerificationResult {
+  return validateAndParsePayProofData(data, {
+    ...options,
+    allowedProviders: options?.allowedProviders ?? ['TELEBIRR'],
+    expectedProvider: options?.expectedProvider ?? 'TELEBIRR',
+  });
+}
+
+/**
+ * End-to-end PayProof verification pipeline (supports TELEBIRR and AWASH):
  * Upload -> Poll until terminal -> Validate business rules -> Return result.
  */
-export async function verifyTelebirrReceiptWithPayProof(
+export async function verifyReceiptWithPayProof(
   imageBuffer: Buffer,
   filename = 'receipt.jpg',
   mimetype = 'image/jpeg',
   options?: VerifyPayProofOptions
 ): Promise<PayProofVerificationResult> {
   const t0 = Date.now();
+  const fallbackProvider: PayProofProvider = options?.expectedProvider ?? options?.allowedProviders?.[0] ?? 'TELEBIRR';
 
   try {
     options?.onProgress?.('reading');
 
     // Step 1: Upload receipt image
-    const { verificationId, initialStatus, requestId: uploadReqId } = await uploadReceiptToPayProof(
+    const { verificationId, requestId: uploadReqId } = await uploadReceiptToPayProof(
       imageBuffer,
       filename,
       mimetype,
@@ -716,10 +857,12 @@ export async function verifyTelebirrReceiptWithPayProof(
 
     const activeRequestId = pollReqId || uploadReqId;
 
-    // Step 3: Validate and parse Telebirr data
-    const result = validateAndParseTelebirrData(data, {
+    // Step 3: Validate and parse PayProof data
+    const result = validateAndParsePayProofData(data, {
       expectedAmount: options?.expectedAmount,
       registeredAccounts: options?.registeredAccounts,
+      allowedProviders: options?.allowedProviders,
+      expectedProvider: options?.expectedProvider,
       maxAgeHours: options?.maxAgeHours,
       requestId: activeRequestId,
     });
@@ -733,11 +876,12 @@ export async function verifyTelebirrReceiptWithPayProof(
     const httpStatus = err?.response?.status;
     const is402 = httpStatus === 402;
     const isTimeout = err.message?.toLowerCase().includes('timeout');
+    const providerLabel = fallbackProvider === 'AWASH' ? 'Awash Bank' : 'Telebirr';
 
     if (is402) {
-      logger.error(`[PayProof] HTTP 402 Payment Required — Telebirr verification subscription/credits exhausted (${err.message})`);
+      logger.error(`[PayProof] HTTP 402 Payment Required — ${providerLabel} verification subscription/credits exhausted (${err.message})`);
     } else {
-      logger.error(`[PayProof] Verification failed: ${err.message}`);
+      logger.error(`[PayProof] ${providerLabel} verification failed: ${err.message}`);
     }
 
     return {
@@ -745,7 +889,7 @@ export async function verifyTelebirrReceiptWithPayProof(
       verified: false,
       status: is402 || isTimeout ? 'FAILED_UPSTREAM' : 'INVALID_RECEIPT',
       code: is402 ? 'SUBSCRIPTION_EXPIRED' : isTimeout ? 'TIMEOUT' : 'ERROR',
-      provider: 'TELEBIRR',
+      provider: fallbackProvider,
       reference: '',
       txnReference: '',
       amount: 0,
@@ -753,10 +897,36 @@ export async function verifyTelebirrReceiptWithPayProof(
       currency: 'ETB',
       durationMs,
       message: is402
-        ? 'Telebirr verification service subscription or credits have expired.'
-        : (err.message || 'Telebirr receipt verification failed.'),
+        ? 'Receipt verification service subscription or credits have expired.'
+        : (err.message || `${providerLabel} receipt verification failed.`),
     };
   }
+}
+
+export async function verifyTelebirrReceiptWithPayProof(
+  imageBuffer: Buffer,
+  filename = 'receipt.jpg',
+  mimetype = 'image/jpeg',
+  options?: VerifyPayProofOptions
+): Promise<PayProofVerificationResult> {
+  return verifyReceiptWithPayProof(imageBuffer, filename, mimetype, {
+    ...options,
+    allowedProviders: options?.allowedProviders ?? ['TELEBIRR'],
+    expectedProvider: options?.expectedProvider ?? 'TELEBIRR',
+  });
+}
+
+export async function verifyAwashReceiptWithPayProof(
+  imageBuffer: Buffer,
+  filename = 'receipt.jpg',
+  mimetype = 'image/jpeg',
+  options?: VerifyPayProofOptions
+): Promise<PayProofVerificationResult> {
+  return verifyReceiptWithPayProof(imageBuffer, filename, mimetype, {
+    ...options,
+    allowedProviders: ['AWASH'],
+    expectedProvider: 'AWASH',
+  });
 }
 
 export interface PayproofResult {

@@ -21,7 +21,7 @@ import { parseReceiptLink } from './receiptLink';
 import { extractAndValidateAwashUrl } from './verifyAwash';
 import { parseBoaReferenceAndSuffix, tryDecryptBoaQrPayload, validateBoaReceiptUrl } from './verifyAbyssinia';
 import { processVerification } from './verification.service';
-import { verifyTelebirrReceiptWithPayProof } from './payproof.service';
+import { verifyReceiptWithPayProof, PayProofProvider } from './payproof.service';
 import { notifyAdminsOnCashierVerification } from './notification.service';
 import prisma from '../utils/prisma';
 import { Prisma } from '@prisma/client';
@@ -61,7 +61,8 @@ export interface VerificationOutcome {
 }
 
 /**
- * Handle verification of Telebirr receipt via PayProof with full DB persistence.
+ * Handle verification of PayProof-backed receipts (Telebirr and Awash Bank) with full DB persistence.
+ * Commercial Bank of Ethiopia (CBE) and Bank of Abyssinia (BOA) never use PayProof.
  */
 async function handlePayProofVerification(
   buffer: Buffer,
@@ -70,41 +71,52 @@ async function handlePayProofVerification(
   cashierId: string,
   organizationId?: string,
   expectedAmount?: number,
-  onProgress?: (stage: 'reading' | 'checking_bank') => void
+  onProgress?: (stage: 'reading' | 'checking_bank') => void,
+  allowedProviders: PayProofProvider[] = ['TELEBIRR']
 ): Promise<VerificationOutcome | null> {
   if (!process.env.PAYPROOF_SECRET_KEY && !process.env.PAYPROOF_API_KEY) return null;
   try {
-    let registeredAccounts: any[] = [];
-    try {
-      if (organizationId) {
+    let registeredAccounts: Array<{ accountNumber: string; accountHolderName: string; bankName?: string }> = [];
+    let accountsLoaded = false;
+    if (organizationId) {
+      try {
         registeredAccounts = await prisma.bankSettlementAccount.findMany({
-          where: { organizationId, isActive: true, bankName: 'TELEBIRR' },
-          select: { accountNumber: true, accountHolderName: true },
+          where: { organizationId, isActive: true, bankName: { in: allowedProviders } },
+          select: { accountNumber: true, accountHolderName: true, bankName: true },
         });
-      } else if (branchId) {
+        accountsLoaded = true;
+      } catch {
+        // Fallback to branch lookup below if bankSettlementAccount query fails
+      }
+    }
+    if (!accountsLoaded && branchId) {
+      try {
         const branch = await prisma.branch.findUnique({
           where: { id: branchId },
           include: {
             organization: {
               include: {
                 bankSettlementAccounts: {
-                  where: { isActive: true, bankName: 'TELEBIRR' },
+                  where: { isActive: true, bankName: { in: allowedProviders } },
                 },
               },
             },
           },
         });
         registeredAccounts = branch?.organization?.bankSettlementAccounts ?? [];
+      } catch {
+        // Continue if DB accounts query fails
       }
-    } catch (e) {
-      // Continue if DB accounts query fails
     }
 
-    const ppOutcome = await verifyTelebirrReceiptWithPayProof(buffer, 'receipt.jpg', mimetype, {
+    const ppOutcome = await verifyReceiptWithPayProof(buffer, 'receipt.jpg', mimetype, {
       expectedAmount,
       registeredAccounts,
+      allowedProviders,
+      expectedProvider: allowedProviders.length === 1 ? allowedProviders[0] : undefined,
       onProgress: onProgress ? (stage: string) => onProgress(stage as any) : undefined,
     });
+    const resolvedProvider: PayProofProvider = ppOutcome.provider || allowedProviders[0] || 'TELEBIRR';
 
     if (ppOutcome.status === 'VERIFIED') {
       let savedRecord: any = null;
@@ -122,7 +134,7 @@ async function handlePayProofVerification(
           // Check if already verified across the organization
           const dup = await prisma.verificationRecord.findFirst({
             where: {
-              provider: 'TELEBIRR',
+              provider: resolvedProvider,
               txnReference: ppOutcome.reference,
               status: 'VERIFIED',
               ...(organizationId ? { branch: { organizationId } } : {}),
@@ -141,7 +153,7 @@ async function handlePayProofVerification(
           });
 
           if (dup) {
-            logger.warn(`[image-verify] Duplicate receipt detected for ${ppOutcome.reference} in organization ${organizationId}`);
+            logger.warn(`[image-verify] Duplicate ${resolvedProvider} receipt detected for ${ppOutcome.reference} in organization ${organizationId}`);
             try {
               const today = new Date(new Date().setHours(0, 0, 0, 0));
               await prisma.dailyReport.upsert({
@@ -163,7 +175,7 @@ async function handlePayProofVerification(
             } catch (_) {}
 
             const matchedAccount = dup.branch?.organization?.bankSettlementAccounts?.find(
-              (a: any) => a.accountNumber === dup.receivingAccount || a.bankName === 'TELEBIRR'
+              (a: any) => a.accountNumber === dup.receivingAccount || a.bankName === resolvedProvider
             );
             const ownerName = dup.branch?.organization?.name || matchedAccount?.accountHolderName || 'Beki Plc';
             const receiverParty =
@@ -171,7 +183,7 @@ async function handlePayProofVerification(
               (ppOutcome.raw as any)?.to_name ||
               (ppOutcome.raw as any)?.pdf_link_data?.to_name ||
               matchedAccount?.accountHolderName ||
-              'SADA';
+              (resolvedProvider === 'AWASH' ? 'Awash Account' : 'SADA');
 
             const dupMessage = buildDuplicateMessage({
               ownerName,
@@ -186,7 +198,7 @@ async function handlePayProofVerification(
               status: 409,
               result: {
                 status: 'FLAGGED_DUPLICATE',
-                provider: 'TELEBIRR',
+                provider: resolvedProvider,
                 txnReference: ppOutcome.reference,
                 amount: Number(dup.amount),
                 settledAmount: Number(dup.amount),
@@ -204,7 +216,7 @@ async function handlePayProofVerification(
               where: {
                 branchId_provider_txnReference: {
                   branchId,
-                  provider: 'TELEBIRR',
+                  provider: resolvedProvider,
                   txnReference: ppOutcome.reference,
                 },
               },
@@ -216,7 +228,7 @@ async function handlePayProofVerification(
               where: {
                 branchId_provider_txnReference: {
                   branchId,
-                  provider: 'TELEBIRR',
+                  provider: resolvedProvider,
                   txnReference: ppOutcome.reference,
                 },
               },
@@ -233,7 +245,7 @@ async function handlePayProofVerification(
               create: {
                 branchId,
                 cashierId,
-                provider: 'TELEBIRR',
+                provider: resolvedProvider,
                 txnReference: ppOutcome.reference,
                 amount: new Prisma.Decimal(ppOutcome.settledAmount),
                 expectedAmount: expectedAmount ? new Prisma.Decimal(expectedAmount) : null,
@@ -254,7 +266,7 @@ async function handlePayProofVerification(
                   branchId,
                   reportDate: today,
                   totalRevenue: ppOutcome.settledAmount,
-                  telebirrTotal: ppOutcome.settledAmount,
+                  telebirrTotal: resolvedProvider === 'TELEBIRR' ? ppOutcome.settledAmount : 0,
                   cbeTotal: 0,
                   cashTotal: 0,
                   totalTransactions: 1,
@@ -262,7 +274,7 @@ async function handlePayProofVerification(
                 },
                 update: {
                   totalRevenue: { increment: ppOutcome.settledAmount },
-                  telebirrTotal: { increment: ppOutcome.settledAmount },
+                  ...(resolvedProvider === 'TELEBIRR' ? { telebirrTotal: { increment: ppOutcome.settledAmount } } : {}),
                   totalTransactions: { increment: 1 },
                 },
               });
@@ -275,11 +287,11 @@ async function handlePayProofVerification(
         }
       }
 
-      // Notify business admin(s) when cashier completes a Telebirr verification
+      // Notify business admin(s) when cashier completes a verification
       if (branchId && cashierId) {
         const notifyResult = savedRecord ? { ...savedRecord } : {
           status: 'VERIFIED',
-          provider: 'TELEBIRR',
+          provider: resolvedProvider,
           txnReference: ppOutcome.reference || ppOutcome.txnReference,
           amount: ppOutcome.settledAmount,
           settledAmount: ppOutcome.settledAmount,
@@ -293,7 +305,7 @@ async function handlePayProofVerification(
           ppOutcome.receiverName ||
           (ppOutcome.raw as any)?.to_name ||
           (ppOutcome.raw as any)?.pdf_link_data?.to_name ||
-          'SADA';
+          (resolvedProvider === 'AWASH' ? 'Awash Account' : 'SADA');
         (notifyResult as any).receiverName = receiverParty;
         (notifyResult as any).receiverParty = receiverParty;
         (notifyResult as any).to_name = receiverParty;
@@ -306,7 +318,7 @@ async function handlePayProofVerification(
           cashierId,
           result: notifyResult,
         }).catch((err) => {
-          logger.warn(`[admin-notify] Failed to notify admin for Telebirr: ${err.message}`);
+          logger.warn(`[admin-notify] Failed to notify admin for ${resolvedProvider}: ${err.message}`);
         });
       }
 
@@ -314,7 +326,7 @@ async function handlePayProofVerification(
         status: 200,
         result: {
           status: 'VERIFIED',
-          provider: 'TELEBIRR',
+          provider: resolvedProvider,
           reference: ppOutcome.reference || ppOutcome.txnReference,
           txnReference: ppOutcome.reference || ppOutcome.txnReference,
           amount: ppOutcome.settledAmount,
@@ -325,7 +337,7 @@ async function handlePayProofVerification(
           payerPhone: ppOutcome.senderPhone,
           receivingAccount: ppOutcome.receiverAccount,
           receiverName: ppOutcome.receiverName || (ppOutcome.raw as any)?.to_name || (ppOutcome.raw as any)?.pdf_link_data?.to_name,
-          to_name: (ppOutcome.raw as any)?.to_name || ppOutcome.to_name || ppOutcome.receiverName || 'SADA',
+          to_name: (ppOutcome.raw as any)?.to_name || ppOutcome.to_name || ppOutcome.receiverName || (resolvedProvider === 'AWASH' ? undefined : 'SADA'),
           transactionDate: ppOutcome.transactionDate ? ppOutcome.transactionDate.toISOString() : undefined,
           message: ppOutcome.message,
           verifiedAt: new Date().toISOString(),
@@ -337,7 +349,7 @@ async function handlePayProofVerification(
         status: 400,
         result: {
           status: 'AMOUNT_MISMATCH',
-          provider: 'TELEBIRR',
+          provider: resolvedProvider,
           txnReference: ppOutcome.reference,
           amount: ppOutcome.settledAmount,
           expectedAmount,
@@ -350,7 +362,7 @@ async function handlePayProofVerification(
         result: {
           status: 'ACCOUNT_NOT_REGISTERED',
           code: 'ACCOUNT_NOT_REGISTERED',
-          provider: 'TELEBIRR',
+          provider: resolvedProvider,
           reference: ppOutcome.reference || ppOutcome.txnReference,
           txnReference: ppOutcome.reference || ppOutcome.txnReference,
           amount: ppOutcome.settledAmount,
@@ -377,7 +389,7 @@ async function handlePayProofVerification(
         result: {
           status: 'FAILED_UPSTREAM',
           code: 'SUBSCRIPTION_EXPIRED',
-          provider: 'TELEBIRR',
+          provider: resolvedProvider,
           txnReference: ppOutcome.reference || null,
           message: ppOutcome.message,
         },
@@ -388,7 +400,7 @@ async function handlePayProofVerification(
         result: {
           status: 'INVALID_RECEIPT',
           code: ppOutcome.code,
-          provider: 'TELEBIRR',
+          provider: resolvedProvider,
           txnReference: ppOutcome.reference || null,
           message: ppOutcome.message,
         },
@@ -399,7 +411,7 @@ async function handlePayProofVerification(
         result: {
           status: 'FAILED_UPSTREAM',
           code: ppOutcome.code,
-          provider: 'TELEBIRR',
+          provider: resolvedProvider,
           txnReference: ppOutcome.reference || null,
           message: ppOutcome.message,
         },
@@ -742,8 +754,26 @@ async function runImageVerificationInner(
     }
   }
 
-  // ── Fast Path for AWASH (100% Independent Local Logic, ZERO PayProof calls) ───
+  const hasPP = Boolean(process.env.PAYPROOF_SECRET_KEY || process.env.PAYPROOF_API_KEY);
+
+  // ── Fast Path for AWASH (PayProof API like Telebirr, with local QR fallback) ──
   if (effectiveProvider === 'AWASH') {
+    if (hasPP) {
+      const pp = await handlePayProofVerification(
+        buffer,
+        mimetype,
+        branchId,
+        cashierId,
+        organizationId,
+        expectedAmount,
+        onProgress,
+        ['AWASH']
+      );
+      if (pp && pp.status !== 502 && pp.result?.status !== 'FAILED_UPSTREAM') {
+        logger.info(`[perf] path=awash-direct-pp status=${pp.result?.status} total=${Date.now() - t0}ms`);
+        return pp;
+      }
+    }
     const [qrValue, ocrResult] = await Promise.all([
       Promise.race([
         decodeReceiptQr(buffer, mimetype).catch(() => null),
@@ -882,7 +912,6 @@ async function runImageVerificationInner(
 
   // Fast Path: When Telebirr is detected or explicit, route straight to PayProof!
   // No local QR decode, no Tesseract OCR, no CPU competition — sub-2s response.
-  const hasPP = Boolean(process.env.PAYPROOF_SECRET_KEY || process.env.PAYPROOF_API_KEY);
   if (effectiveProvider === 'TELEBIRR' && hasPP) {
     const pp = await handlePayProofVerification(
       buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress
@@ -1042,8 +1071,24 @@ async function runImageVerificationInner(
     }
   }
 
-  // Independent Awash Bank handling (NEVER routed through PayProof)
+  // Awash Bank handling: route through PayProof (just like Telebirr), falling back locally if PayProof is disabled/unavailable
   if (detectedProvider === 'AWASH') {
+    if (hasPP) {
+      const ppResult = await handlePayProofVerification(
+        buffer,
+        mimetype,
+        branchId,
+        cashierId,
+        organizationId,
+        expectedAmount,
+        onProgress,
+        ['AWASH']
+      );
+      if (ppResult && ppResult.status !== 502 && ppResult.result?.status !== 'FAILED_UPSTREAM') {
+        logger.info(`[perf] path=awash-post-ocr-pp status=${ppResult.result?.status} total=${Date.now() - t0}ms`);
+        return ppResult;
+      }
+    }
     return verifyAwashImageLocally({
       branchId,
       cashierId,
@@ -1104,8 +1149,23 @@ async function runImageVerificationInner(
     }
   }
 
-  // Handle AWASH / BOA if discovered via dissectPayload (still NEVER call PayProof)
+  // Handle AWASH / BOA if discovered via dissectPayload (Awash uses PayProof when available; BOA never calls PayProof)
   if (detectedProvider === 'AWASH') {
+    if (hasPP) {
+      const ppResult = await handlePayProofVerification(
+        buffer,
+        mimetype,
+        branchId,
+        cashierId,
+        organizationId,
+        expectedAmount,
+        onProgress,
+        ['AWASH']
+      );
+      if (ppResult && ppResult.status !== 502 && ppResult.result?.status !== 'FAILED_UPSTREAM') {
+        return ppResult;
+      }
+    }
     return verifyAwashImageLocally({
       branchId,
       cashierId,
@@ -1134,14 +1194,25 @@ async function runImageVerificationInner(
 
   // Unreadable receipt handling
   if (!txnReference || detectedProvider === 'UNKNOWN') {
-    const mentionsNonTelebirrBank = /(?:AWASH|CBE|COMMERCIAL\s*BANK|BOA|ABYSSINIA|DASHEN|ZEMEN|M-?PESA|SIINQEE)/i.test(
+    const mentionsLocalOnlyBank = /(?:CBE|COMMERCIAL\s*BANK|BOA|ABYSSINIA|DASHEN|ZEMEN|M-?PESA|SIINQEE)/i.test(
       ocrText
     );
-    // If PayProof was running in background (and image isn't another bank's receipt), check its result
-    if (hasPP && !mentionsNonTelebirrBank && (!effectiveProvider || effectiveProvider === 'TELEBIRR')) {
-      const ppResult = await runPayProof();
-      if (ppResult) {
-        return ppResult;
+    // If PayProof can resolve Telebirr/Awash receipts (never CBE or BOA), check PayProof result
+    if (hasPP && !mentionsLocalOnlyBank && (!effectiveProvider || effectiveProvider === 'TELEBIRR' || effectiveProvider === 'AWASH')) {
+      const ppFallback = ppPromise
+        ? await runPayProof()
+        : await handlePayProofVerification(
+            buffer,
+            mimetype,
+            branchId,
+            cashierId,
+            organizationId,
+            expectedAmount,
+            onProgress,
+            ['TELEBIRR', 'AWASH']
+          );
+      if (ppFallback) {
+        return ppFallback;
       }
     }
 

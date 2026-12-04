@@ -7,7 +7,7 @@ import { processVerification } from '../services/verification.service';
 import { dissectPayload } from '../services/linkDissector';
 import { parseBoaReferenceAndSuffix } from '../services/verifyAbyssinia';
 import { runImageVerification } from '../services/imageVerify.service';
-import { verifyTelebirrReceiptWithPayProof } from '../services/payproof.service';
+import { verifyReceiptWithPayProof, PayProofProvider } from '../services/payproof.service';
 import prisma from '../utils/prisma';
 import logger from '../utils/logger';
 import { buildDuplicateMessage } from '../utils/duplicateFormatter';
@@ -419,19 +419,28 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
       expectedAmount = parseFloat(String(req.query.expectedAmount));
     }
 
-    // Explicit provider check if provided: TELEBIRR ONLY
+    // Explicit provider check if provided: TELEBIRR and AWASH only (CBE and BOA do not integrate with PayProof)
     const requestedProvider = req.body.provider || req.query.provider;
-    if (requestedProvider && !String(requestedProvider).toUpperCase().includes('TELEBIRR')) {
+    const requestedUpper = requestedProvider ? String(requestedProvider).trim().toUpperCase() : '';
+    const isTelebirrReq = requestedUpper.includes('TELEBIRR');
+    const isAwashReq = requestedUpper.includes('AWASH');
+    if (requestedUpper && !isTelebirrReq && !isAwashReq) {
       res.status(422).json({
         success: false,
         verified: false,
         status: 'INVALID_RECEIPT',
         code: 'UNSUPPORTED_BANK',
-        provider: 'TELEBIRR',
-        message: `Only Telebirr receipt verification is supported by this endpoint. Bank/provider "${requestedProvider}" is not supported here.`,
+        provider: requestedUpper,
+        message: `PayProof only supports Telebirr and Awash Bank. Commercial Bank of Ethiopia (CBE) and Bank of Abyssinia (BOA) do not integrate with PayProof.`,
       });
       return;
     }
+
+    const allowedProviders: PayProofProvider[] = isAwashReq
+      ? ['AWASH']
+      : isTelebirrReq
+      ? ['TELEBIRR']
+      : ['TELEBIRR', 'AWASH'];
 
     if (wantsStream) {
       res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
@@ -445,7 +454,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
 
     // Optional context resolution
     let context = await resolveBranchAndCashier(req).catch(() => null);
-    let registeredAccounts: Array<{ accountNumber: string; accountHolderName: string }> = [];
+    let registeredAccounts: Array<{ accountNumber: string; accountHolderName: string; bankName?: string }> = [];
 
     if (context?.branchId) {
       try {
@@ -455,7 +464,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
             organization: {
               include: {
                 bankSettlementAccounts: {
-                  where: { isActive: true, bankName: 'TELEBIRR' },
+                  where: { isActive: true, bankName: { in: allowedProviders } },
                 },
               },
             },
@@ -467,14 +476,14 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
       }
     } else {
       // Unauthenticated request (curl test or public verify endpoint):
-      // Look up default branch & registered Telebirr accounts from DB
+      // Look up default branch & registered Telebirr/Awash accounts from DB
       try {
         const defaultBranch = await prisma.branch.findFirst({
           include: {
             organization: {
               include: {
                 bankSettlementAccounts: {
-                  where: { isActive: true, bankName: 'TELEBIRR' },
+                  where: { isActive: true, bankName: { in: allowedProviders } },
                 },
               },
             },
@@ -491,8 +500,8 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
           registeredAccounts = defaultBranch.organization?.bankSettlementAccounts ?? [];
         } else {
           registeredAccounts = await prisma.bankSettlementAccount.findMany({
-            where: { isActive: true, bankName: 'TELEBIRR' },
-            select: { accountNumber: true, accountHolderName: true },
+            where: { isActive: true, bankName: { in: allowedProviders } },
+            select: { accountNumber: true, accountHolderName: true, bankName: true },
           });
         }
       } catch (e) {
@@ -532,15 +541,17 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
       reservationId = reservation.reservationId;
     }
 
-    let outcome: Awaited<ReturnType<typeof verifyTelebirrReceiptWithPayProof>>;
+    let outcome: Awaited<ReturnType<typeof verifyReceiptWithPayProof>>;
     try {
-      outcome = await verifyTelebirrReceiptWithPayProof(
+      outcome = await verifyReceiptWithPayProof(
         req.file.buffer,
         req.file.originalname || 'receipt.jpg',
         req.file.mimetype || 'image/jpeg',
         {
           expectedAmount,
           registeredAccounts,
+          allowedProviders,
+          expectedProvider: allowedProviders.length === 1 ? allowedProviders[0] : undefined,
           onProgress: wantsStream ? (stage) => sendStreamEvent({ stage }) : undefined,
         }
       );
@@ -548,6 +559,8 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
       await releaseVerificationCredit(reservationId, `PayProof error: ${ppErr?.message || 'unknown'}`);
       throw ppErr;
     }
+
+    const resolvedProvider: PayProofProvider = outcome.provider || allowedProviders[0] || 'TELEBIRR';
 
     // Check for existing verified record across organization before accepting
     let organizationId: string | undefined = undefined;
@@ -565,7 +578,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
       try {
         const dup = await prisma.verificationRecord.findFirst({
           where: {
-            provider: 'TELEBIRR',
+            provider: resolvedProvider,
             txnReference: outcome.reference,
             status: 'VERIFIED',
             ...(organizationId ? { branch: { organizationId } } : {}),
@@ -584,7 +597,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
         });
 
         if (dup) {
-          logger.warn(`[PayProof] Duplicate receipt detected: ${outcome.reference}`);
+          logger.warn(`[PayProof] Duplicate ${resolvedProvider} receipt detected: ${outcome.reference}`);
           if (context?.branchId) {
             try {
               const today = new Date(new Date().setHours(0, 0, 0, 0));
@@ -608,7 +621,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
           }
 
           const matchedAccount = dup.branch?.organization?.bankSettlementAccounts?.find(
-            (a: any) => a.accountNumber === dup.receivingAccount || a.bankName === 'TELEBIRR'
+            (a: any) => a.accountNumber === dup.receivingAccount || a.bankName === resolvedProvider
           );
           const ownerName = dup.branch?.organization?.name || matchedAccount?.accountHolderName || 'Beki Plc';
           const receiverParty =
@@ -616,7 +629,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
             (outcome.raw as any)?.to_name ||
             (outcome.raw as any)?.pdf_link_data?.to_name ||
             matchedAccount?.accountHolderName ||
-            'SADA';
+            (resolvedProvider === 'AWASH' ? 'Awash Account' : 'SADA');
 
           const dupMessage = buildDuplicateMessage({
             ownerName,
@@ -631,7 +644,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
             success: false,
             verified: false,
             status: 'FLAGGED_DUPLICATE',
-            provider: 'TELEBIRR',
+            provider: resolvedProvider,
             reference: outcome.reference,
             txnReference: outcome.reference,
             amount: Number(dup.amount),
@@ -651,7 +664,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
           }
           await commitVerificationCredit(reservationId, {
             verificationRecordId: dup.id,
-            provider: 'TELEBIRR',
+            provider: resolvedProvider,
             txnReference: outcome.reference,
             verificationResult: 'FLAGGED_DUPLICATE',
           });
@@ -674,7 +687,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
             where: {
               branchId_provider_txnReference: {
                 branchId: context.branchId,
-                provider: 'TELEBIRR',
+                provider: resolvedProvider,
                 txnReference: outcome.reference,
               },
             },
@@ -686,7 +699,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
             where: {
               branchId_provider_txnReference: {
                 branchId: context.branchId,
-                provider: 'TELEBIRR',
+                provider: resolvedProvider,
                 txnReference: outcome.reference,
               },
             },
@@ -703,7 +716,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
             create: {
               branchId: context.branchId,
               cashierId: context.cashierId,
-              provider: 'TELEBIRR',
+              provider: resolvedProvider,
               txnReference: outcome.reference,
               amount: new Prisma.Decimal(outcome.settledAmount),
               expectedAmount: expectedAmount ? new Prisma.Decimal(expectedAmount) : null,
@@ -724,7 +737,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
                 branchId: context.branchId,
                 reportDate: today,
                 totalRevenue: outcome.settledAmount,
-                telebirrTotal: outcome.settledAmount,
+                telebirrTotal: resolvedProvider === 'TELEBIRR' ? outcome.settledAmount : 0,
                 cbeTotal: 0,
                 cashTotal: 0,
                 totalTransactions: 1,
@@ -732,7 +745,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
               },
               update: {
                 totalRevenue: { increment: outcome.settledAmount },
-                telebirrTotal: { increment: outcome.settledAmount },
+                ...(resolvedProvider === 'TELEBIRR' ? { telebirrTotal: { increment: outcome.settledAmount } } : {}),
                 totalTransactions: { increment: 1 },
               },
             });
@@ -748,7 +761,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
     if (outcome.status === 'VERIFIED' && context?.branchId && context?.cashierId) {
       const notifyResult = savedRecord ? { ...savedRecord } : {
         status: 'VERIFIED',
-        provider: 'TELEBIRR',
+        provider: resolvedProvider,
         txnReference: outcome.reference || (outcome as any).txnReference,
         amount: outcome.settledAmount || outcome.amount,
         settledAmount: outcome.settledAmount || outcome.amount,
@@ -763,7 +776,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
         (outcome as any).to_name ||
         (outcome.raw as any)?.to_name ||
         (outcome.raw as any)?.pdf_link_data?.to_name ||
-        'SADA';
+        (resolvedProvider === 'AWASH' ? 'Awash Account' : 'SADA');
       (notifyResult as any).receiverName = finalParty;
       (notifyResult as any).receiverParty = finalParty;
       (notifyResult as any).to_name = finalParty;
@@ -803,14 +816,14 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
     if (isPayProofChargeable) {
       await commitVerificationCredit(reservationId, {
         verificationRecordId: savedRecord?.id ?? null,
-        provider: 'TELEBIRR',
+        provider: resolvedProvider,
         txnReference: finalRef || null,
         verificationResult: String(outcome.status),
       });
     } else {
       await releaseVerificationCredit(reservationId, `PayProof non-chargeable (${outcome.status})`);
     }
-    const finalToName = (outcome as any).to_name || (outcome.raw as any)?.to_name || outcome.receiverName || 'SADA';
+    const finalToName = (outcome as any).to_name || (outcome.raw as any)?.to_name || outcome.receiverName || (resolvedProvider === 'AWASH' ? undefined : 'SADA');
     const finalReceiver = outcome.receiverName || finalToName;
 
     const responsePayload = {

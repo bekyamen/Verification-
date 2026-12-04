@@ -4,6 +4,7 @@ import assert from 'node:assert';
 import axios from 'axios';
 import {
   validateAndParseTelebirrData,
+  validateAndParsePayProofData,
   phonesMatch,
   normalizePhone,
   uploadReceiptToPayProof,
@@ -842,6 +843,122 @@ describe('PayProof Telebirr Verification Service', () => {
       assert.strictEqual(payproofCalled, true);
       assert.strictEqual(res.status, 'VERIFIED');
       assert.strictEqual(res.amountExtracted, 250);
+    });
+  });
+
+  describe('Awash Bank via PayProof & CBE/BOA Strict Exclusion', () => {
+    it('validates PayProof Awash Bank lookup response against masked Awash settlement account', () => {
+      const awashPayload: PayProofVerificationData = {
+        id: 253,
+        status: 'FAILED',
+        bank_name: 'AWASH',
+        reference_number: '260811134936338',
+        amount: '100000' as any,
+        service_fee: '6.9' as any,
+        transaction_date: '2026-08-11T10:49:37Z',
+        to_account: '01320******500',
+        to_name: 'TIGIST GETACHEW ALI',
+        from_name: 'YORDANOS LULU KIBRET',
+        from_account: '01347******4600/BANK',
+        step1_link_verified: true,
+        step1_link_url: 'https://awashpay.awashbank.com:8225/-2KG6ZBSP3M-5J17WH',
+        pdf_link_data: {
+          settled_amount: '100000' as any,
+          reference_number: '260811134936338',
+          to_account: '01320******500',
+          to_name: 'TIGIST GETACHEW ALI',
+          transaction_date: '2026-08-11 13:49:37',
+        },
+        ai_extracted_data: {
+          bank_name: 'Awash Bank',
+          step1_link_verification: { status: 'verified' },
+        },
+      };
+
+      const okRes = validateAndParsePayProofData(awashPayload, {
+        allowedProviders: ['TELEBIRR', 'AWASH'],
+        registeredAccounts: [
+          { bankName: 'AWASH', accountNumber: '01320123456500', accountHolderName: 'Tigist Getachew Ali' },
+        ],
+      });
+      assert.strictEqual(okRes.verified, true);
+      assert.strictEqual(okRes.status, 'VERIFIED');
+      assert.strictEqual(okRes.provider, 'AWASH');
+      assert.strictEqual(okRes.amount, 100000);
+      assert.strictEqual(okRes.reference, '260811134936338');
+
+      const mismatchRes = validateAndParsePayProofData(awashPayload, {
+        allowedProviders: ['AWASH'],
+        registeredAccounts: [
+          { bankName: 'AWASH', accountNumber: '01399999999999', accountHolderName: 'Another Account' },
+        ],
+      });
+      assert.strictEqual(mismatchRes.verified, false);
+      assert.strictEqual(mismatchRes.status, 'ACCOUNT_NOT_REGISTERED');
+    });
+
+    it('strictly rejects CBE and Bank of Abyssinia (BOA) even when PayProof allows Telebirr and Awash', () => {
+      for (const bankName of ['CBE', 'Commercial Bank of Ethiopia', 'BOA', 'Bank of Abyssinia']) {
+        const res = validateAndParsePayProofData(
+          {
+            id: 500,
+            status: 'VERIFIED',
+            bank_name: bankName,
+            reference_number: 'FT2612345678',
+            amount: 500,
+          },
+          { allowedProviders: ['TELEBIRR', 'AWASH'] }
+        );
+        assert.strictEqual(res.verified, false);
+        assert.strictEqual(res.code, 'UNSUPPORTED_BANK');
+      }
+    });
+
+    it('pollPayProofVerification waits for official portal link_fetching instead of exiting early on is_duplicate', async () => {
+      process.env.PAYPROOF_SECRET_KEY = 'sk_live_test_dummy_key';
+      process.env.PAYPROOF_BASE_URL = 'https://verifyitet.duckdns.org';
+
+      let polls = 0;
+      const originalGet = axios.get;
+      (axios as any).get = async () => {
+        polls++;
+        if (polls === 1) {
+          return {
+            status: 200,
+            headers: {},
+            data: {
+              id: 253,
+              status: 'PROCESSING',
+              is_duplicate: true,
+              step1_link_verified: false,
+              pdf_link_data: null,
+            },
+          };
+        }
+        return {
+          status: 200,
+          headers: {},
+          data: {
+            id: 253,
+            status: 'FAILED',
+            is_duplicate: true,
+            step1_link_verified: true,
+            pdf_link_data: {
+              reference_number: '260811134936338',
+              settled_amount: '100000',
+            },
+          },
+        };
+      };
+
+      try {
+        const res = await pollPayProofVerification(253, { intervalMs: 5, timeoutMs: 2000 });
+        assert.strictEqual(polls, 2);
+        assert.strictEqual(res.data.step1_link_verified, true);
+        assert.strictEqual(res.data.pdf_link_data?.reference_number, '260811134936338');
+      } finally {
+        (axios as any).get = originalGet;
+      }
     });
   });
 });
