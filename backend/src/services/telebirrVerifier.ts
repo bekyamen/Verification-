@@ -6,7 +6,16 @@
  */
 
 import { ProviderVerifier, VerificationRequest, ProviderVerificationResult } from './verificationEngine';
-import { verifyTelebirr } from './verifyTelebirr';
+import {
+  verifyTelebirr,
+  directTelebirrAvailable,
+  recordDirectTelebirrFailure,
+  recordDirectTelebirrSuccess,
+} from './verifyTelebirr';
+import {
+  verifyTelebirrReferenceViaPayProof,
+  PayProofVerificationResult,
+} from './payproof.service';
 import logger from '../utils/logger';
 
 /** Normalize an Ethiopian phone number to its 9-digit core (no prefix). */
@@ -47,7 +56,71 @@ function phonesMatch(a: string, b: string): boolean {
   return false;
 }
 
+function defaultIsPayProofConfigured(): boolean {
+  return Boolean(process.env.PAYPROOF_API_KEY?.trim() || process.env.PAYPROOF_SECRET_KEY?.trim());
+}
+
+function mapPayProofToProviderResult(
+  ppResult: PayProofVerificationResult,
+  fallbackRef: string
+): ProviderVerificationResult {
+  const statusMap: Record<PayProofVerificationResult['status'], ProviderVerificationResult['status']> = {
+    VERIFIED: 'VERIFIED',
+    AMOUNT_MISMATCH: 'AMOUNT_MISMATCH',
+    INVALID_RECEIPT: 'INVALID_RECEIPT',
+    FAILED_UPSTREAM: 'FAILED_UPSTREAM',
+    WRONG_RECEIVER: 'WRONG_RECEIVER',
+    FLAGGED_DUPLICATE: 'FLAGGED_DUPLICATE',
+    ACCOUNT_NOT_REGISTERED: 'ACCOUNT_NOT_REGISTERED',
+  };
+
+  return {
+    status: statusMap[ppResult.status] ?? 'FAILED_UPSTREAM',
+    amountExtracted: ppResult.settledAmount || ppResult.amount || 0,
+    payerName: ppResult.senderName || undefined,
+    receiverAccount: ppResult.receiverAccount || undefined,
+    receiverName: ppResult.receiverName || ppResult.to_name || undefined,
+    senderAccount: ppResult.senderPhone || undefined,
+    date: ppResult.transactionDate,
+    reference: ppResult.reference || ppResult.txnReference || fallbackRef,
+    code: ppResult.code,
+    message: ppResult.message,
+  };
+}
+
+export interface TelebirrVerifierDeps {
+  verifyDirect?: typeof verifyTelebirr;
+  verifyPayProof?: typeof verifyTelebirrReferenceViaPayProof;
+  isDirectAvailable?: typeof directTelebirrAvailable;
+  recordDirectFailure?: typeof recordDirectTelebirrFailure;
+  recordDirectSuccess?: typeof recordDirectTelebirrSuccess;
+  isPayProofEnabled?: () => boolean;
+}
+
 export class TelebirrVerifier implements ProviderVerifier {
+  private readonly verifyDirect: typeof verifyTelebirr;
+  private readonly verifyPayProof: typeof verifyTelebirrReferenceViaPayProof;
+  private readonly isDirectAvailable: typeof directTelebirrAvailable;
+  private readonly recordDirectFailure: typeof recordDirectTelebirrFailure;
+  private readonly recordDirectSuccess: typeof recordDirectTelebirrSuccess;
+  private readonly isPayProofEnabled: () => boolean;
+
+  constructor(deps?: TelebirrVerifierDeps) {
+    this.verifyDirect = deps?.verifyDirect ?? verifyTelebirr;
+    this.verifyPayProof = deps?.verifyPayProof ?? verifyTelebirrReferenceViaPayProof;
+    this.isDirectAvailable = deps?.isDirectAvailable ?? directTelebirrAvailable;
+    this.recordDirectFailure = deps?.recordDirectFailure ?? recordDirectTelebirrFailure;
+    this.recordDirectSuccess = deps?.recordDirectSuccess ?? recordDirectTelebirrSuccess;
+    this.isPayProofEnabled = deps?.isPayProofEnabled ?? defaultIsPayProofConfigured;
+  }
+
+  private async verifyViaPayProof(payload: VerificationRequest): Promise<ProviderVerificationResult> {
+    const ppResult = await this.verifyPayProof(payload.txnReference!, {
+      registeredAccounts: payload.registeredAccounts,
+    });
+    return mapPayProofToProviderResult(ppResult, payload.txnReference!);
+  }
+
   async verify(payload: VerificationRequest): Promise<ProviderVerificationResult> {
     const registeredAccounts = payload.registeredAccounts || [];
     if (registeredAccounts.length === 0) {
@@ -62,11 +135,22 @@ export class TelebirrVerifier implements ProviderVerifier {
       return { status: 'INVALID_RECEIPT', amountExtracted: payload.amount || 0, message: 'Missing Telebirr transaction reference.' };
     }
 
+    if (!this.isDirectAvailable() && this.isPayProofEnabled()) {
+      logger.info(`[TelebirrVerifier] Direct Ethio Telecom portal unavailable; verifying '${payload.txnReference}' via PayProof`);
+      return this.verifyViaPayProof(payload);
+    }
+
     try {
-      const res = await verifyTelebirr(payload.txnReference);
+      const res = await this.verifyDirect(payload.txnReference);
       if (!res) {
+        if (this.isPayProofEnabled()) {
+          logger.warn(`[TelebirrVerifier] Direct Telebirr returned empty data for '${payload.txnReference}'; failing over to PayProof`);
+          return this.verifyViaPayProof(payload);
+        }
         return { status: 'FAILED_UPSTREAM', amountExtracted: 0, message: 'Telebirr verification returned no data.' };
       }
+
+      this.recordDirectSuccess();
 
       const txStatusRaw = (res.transactionStatus || '').trim();
       if (txStatusRaw && /fail|cancel|declin|revers|pending|unpaid|error|reject/i.test(txStatusRaw)) {
@@ -337,7 +421,19 @@ export class TelebirrVerifier implements ProviderVerifier {
         };
       }
 
-      // ── Network blocked (firewall / ISP / TCP timeout) ────────────────────
+      // ── Network blocked (firewall / ISP / TCP timeout) or upstream 5xx ──
+      const isUpstreamOrNetwork = Boolean(e.isNetworkBlocked) || (typeof e.statusCode === 'number' && e.statusCode >= 500);
+      if (e.isNetworkBlocked) {
+        this.recordDirectFailure();
+      }
+
+      if (isUpstreamOrNetwork && this.isPayProofEnabled()) {
+        logger.warn(
+          `[TelebirrVerifier] Direct Telebirr fetch failed (${e.message || e.statusCode}); failing over to PayProof for '${payload.txnReference}'`
+        );
+        return this.verifyViaPayProof(payload);
+      }
+
       if (e.isNetworkBlocked) {
         return {
           status: 'FAILED_UPSTREAM',

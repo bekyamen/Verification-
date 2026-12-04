@@ -683,8 +683,8 @@ describe('Plans, Usage Limits & Top-Up Billing System', () => {
       kind: 'SUBSCRIPTION',
       targetCode: 'BUSINESS',
       billingCycleMonths: 1,
-      provider: 'TELEBIRR',
-      txnReference: 'TB88776655',
+      provider: 'CBE',
+      txnReference: 'FT88776655',
       verifierFn: mockVerifier,
     });
     assert.equal(upgRes.ok, true);

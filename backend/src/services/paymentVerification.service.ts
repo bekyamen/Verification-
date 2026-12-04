@@ -667,15 +667,33 @@ async function _verifyAndApplyBillingPaymentImpl(
     requiredAmountEtb = resolved.requiredAmountEtb;
   }
 
-  // 2. Parse proof (transaction reference OR pasted SMS) with wrong-provider fallback
+  // 2. Enforce CBE-only billing payments & parse proof (transaction reference OR pasted SMS)
   // Note: format/parse typos do not burn the 5/hour verification attempt quota.
+  if (input.provider && input.provider !== 'CBE') {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: 'PROVIDER_NOT_SUPPORTED',
+      message: 'Payments are accepted via Commercial Bank of Ethiopia (CBE) only.',
+    };
+  }
+
   const rawProof = (input.proofText ?? input.txnReference ?? '').trim();
-  const extracted = extractBillingProof(rawProof, input.provider);
+  const extracted = extractBillingProof(rawProof, 'CBE');
   if (!extracted.ok) {
     return { ok: false, statusCode: 400, code: 'INVALID_PROOF_FORMAT', message: extracted.reason };
   }
 
-  const effectiveProvider = extracted.provider;
+  if (extracted.provider !== 'CBE') {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: 'PROVIDER_NOT_SUPPORTED',
+      message: 'Payments are accepted via Commercial Bank of Ethiopia (CBE) only. Please send your payment to our CBE account.',
+    };
+  }
+
+  const effectiveProvider = 'CBE' as const;
   const cleanRef = extracted.txnReference;
   const platformAccount = getPlatformBillingAccounts().find((a) => a.provider === effectiveProvider);
   if (!platformAccount?.accountNumber) {

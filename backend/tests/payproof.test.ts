@@ -1,3 +1,4 @@
+import '../src/polyfills';
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import axios from 'axios';
@@ -8,8 +9,10 @@ import {
   uploadReceiptToPayProof,
   pollPayProofVerification,
   verifyTelebirrReceiptWithPayProof,
+  verifyTelebirrReferenceViaPayProof,
   PayProofVerificationData,
 } from '../src/services/payproof.service';
+import { TelebirrVerifier } from '../src/services/telebirrVerifier';
 
 describe('PayProof Telebirr Verification Service', () => {
   describe('phonesMatch & normalizePhone', () => {
@@ -611,6 +614,234 @@ describe('PayProof Telebirr Verification Service', () => {
       assert(formatted.includes('📅 18 Jul 2026, 1:55 PM'));
       assert(formatted.includes('ሐምሌ 11, 2018, 7:55 ከሰዓት'));
       assert(formatted.includes('from verification'));
+    });
+  });
+
+  describe('Telebirr Reference Lookup & Failover via PayProof', () => {
+    it('rejects invalid Telebirr reference format without calling PayProof', async () => {
+      let postCalled = false;
+      const originalPost = axios.post;
+      (axios as any).post = async () => {
+        postCalled = true;
+        return {};
+      };
+
+      try {
+        const res = await verifyTelebirrReferenceViaPayProof('bad ref!!');
+        assert.strictEqual(postCalled, false);
+        assert.strictEqual(res.verified, false);
+        assert.strictEqual(res.status, 'INVALID_RECEIPT');
+        assert.strictEqual(res.code, 'INVALID_REFERENCE');
+      } finally {
+        (axios as any).post = originalPost;
+      }
+    });
+
+    it('uploads synthetic ref+URL JPEG with qr_payload and succeeds when PayProof returns official Ethio Telecom link data', async () => {
+      process.env.PAYPROOF_SECRET_KEY = 'sk_live_test_dummy_key';
+      process.env.PAYPROOF_BASE_URL = 'https://verifyitet.duckdns.org';
+
+      let capturedMultipart = '';
+      const originalPost = axios.post;
+      const originalGet = axios.get;
+
+      (axios as any).post = async (_url: string, body: any) => {
+        if (typeof body?.getBuffer === 'function') {
+          capturedMultipart = body.getBuffer().toString('utf8');
+        }
+        return {
+          status: 201,
+          headers: { 'x-request-id': 'req-ref-1' },
+          data: { id: 901, status: 'PENDING' },
+        };
+      };
+
+      (axios as any).get = async () => ({
+        status: 200,
+        headers: { 'x-request-id': 'req-ref-poll-1' },
+        data: {
+          id: 901,
+          status: 'VERIFIED',
+          bank_name: 'TELEBIRR',
+          reference_number: 'DL484Q5S1Y',
+          amount: 252.0,
+          service_fee: 2.0,
+          to_account: '2519****5625',
+          to_name: 'bereket TEREFE AYELE',
+          from_name: 'SADA MUSSEIN ADAM',
+          transaction_date: '2026-12-04T18:15:33Z',
+          pdf_link_data: {
+            settled_amount: '250',
+            to_account: '2519****5625',
+            to_name: 'bereket TEREFE AYELE',
+            from_name: 'SADA MUSSEIN ADAM',
+            reference_number: 'DL484Q5S1Y',
+          },
+          ai_extracted_data: {
+            step1_link_verification: { status: 'verified' },
+          },
+        },
+      });
+
+      try {
+        const res = await verifyTelebirrReferenceViaPayProof(
+          'https://transactioninfo.ethiotelecom.et/receipt/DL484Q5S1Y',
+          {
+            registeredAccounts: [{ accountNumber: '0940395625', accountHolderName: 'Bereket Terefe' }],
+            pollIntervalMs: 10,
+            timeoutMs: 2000,
+          }
+        );
+
+        assert.strictEqual(res.verified, true);
+        assert.strictEqual(res.status, 'VERIFIED');
+        assert.strictEqual(res.amount, 250);
+        assert.strictEqual(res.reference, 'DL484Q5S1Y');
+        assert.strictEqual(res.receiverAccount, '2519****5625');
+        assert(capturedMultipart.includes('name="qr_payload"'));
+        assert(capturedMultipart.includes('https://transactioninfo.ethiotelecom.et/receipt/DL484Q5S1Y'));
+      } finally {
+        (axios as any).post = originalPost;
+        (axios as any).get = originalGet;
+      }
+    });
+
+    it('fails closed when PayProof verifies without official Ethio Telecom link data', async () => {
+      process.env.PAYPROOF_SECRET_KEY = 'sk_live_test_dummy_key';
+      process.env.PAYPROOF_BASE_URL = 'https://verifyitet.duckdns.org';
+
+      const originalPost = axios.post;
+      const originalGet = axios.get;
+
+      (axios as any).post = async () => ({
+        status: 201,
+        headers: { 'x-request-id': 'req-ref-2' },
+        data: { id: 902, status: 'PENDING' },
+      });
+
+      (axios as any).get = async () => ({
+        status: 200,
+        headers: { 'x-request-id': 'req-ref-poll-2' },
+        data: {
+          id: 902,
+          status: 'VERIFIED',
+          bank_name: 'TELEBIRR',
+          reference_number: 'DL484Q5S1Y',
+          amount: 250,
+          to_account: '2519****5625',
+        },
+      });
+
+      try {
+        const res = await verifyTelebirrReferenceViaPayProof('DL484Q5S1Y', {
+          pollIntervalMs: 10,
+          timeoutMs: 2000,
+        });
+
+        assert.strictEqual(res.verified, false);
+        assert.strictEqual(res.status, 'INVALID_RECEIPT');
+        assert.strictEqual(res.code, 'LINK_VERIFICATION_MISSING');
+      } finally {
+        (axios as any).post = originalPost;
+        (axios as any).get = originalGet;
+      }
+    });
+
+    it('TelebirrVerifier fails over to PayProof when direct portal is network-blocked', async () => {
+      let failureRecorded = false;
+      let payproofCalledWithRef = '';
+
+      const verifier = new TelebirrVerifier({
+        isDirectAvailable: () => true,
+        isPayProofEnabled: () => true,
+        recordDirectFailure: () => {
+          failureRecorded = true;
+        },
+        recordDirectSuccess: () => {},
+        verifyDirect: async () => {
+          const err: any = new Error('Telebirr server unreachable (ECONNABORTED).');
+          err.isNetworkBlocked = true;
+          err.statusCode = 502;
+          throw err;
+        },
+        verifyPayProof: async (ref) => {
+          payproofCalledWithRef = ref;
+          return {
+            success: true,
+            verified: true,
+            status: 'VERIFIED',
+            provider: 'TELEBIRR',
+            reference: 'DL484Q5S1Y',
+            txnReference: 'DL484Q5S1Y',
+            amount: 250,
+            settledAmount: 250,
+            currency: 'ETB',
+            receiverAccount: '2519****5625',
+            receiverName: 'bereket TEREFE AYELE',
+            senderName: 'SADA MUSSEIN ADAM',
+            transactionDate: new Date('2026-12-04T18:15:33.000Z'),
+          };
+        },
+      });
+
+      const res = await verifier.verify({
+        provider: 'TELEBIRR',
+        txnReference: 'DL484Q5S1Y',
+        branchId: 'branch-1',
+        cashierId: 'cashier-1',
+        registeredAccounts: [{ accountNumber: '0940395625', accountHolderName: 'Bereket Terefe' } as any],
+      });
+
+      assert.strictEqual(failureRecorded, true);
+      assert.strictEqual(payproofCalledWithRef, 'DL484Q5S1Y');
+      assert.strictEqual(res.status, 'VERIFIED');
+      assert.strictEqual(res.amountExtracted, 250);
+      assert.strictEqual(res.reference, 'DL484Q5S1Y');
+      assert.strictEqual(res.receiverAccount, '2519****5625');
+      assert.strictEqual(res.payerName, 'SADA MUSSEIN ADAM');
+    });
+
+    it('TelebirrVerifier routes straight to PayProof when direct portal is already paused', async () => {
+      let directCalled = false;
+      let payproofCalled = false;
+
+      const verifier = new TelebirrVerifier({
+        isDirectAvailable: () => false,
+        isPayProofEnabled: () => true,
+        recordDirectFailure: () => {},
+        recordDirectSuccess: () => {},
+        verifyDirect: async () => {
+          directCalled = true;
+          return null;
+        },
+        verifyPayProof: async () => {
+          payproofCalled = true;
+          return {
+            success: true,
+            verified: true,
+            status: 'VERIFIED',
+            provider: 'TELEBIRR',
+            reference: 'DL484Q5S1Y',
+            txnReference: 'DL484Q5S1Y',
+            amount: 250,
+            settledAmount: 250,
+            currency: 'ETB',
+          };
+        },
+      });
+
+      const res = await verifier.verify({
+        provider: 'TELEBIRR',
+        txnReference: 'DL484Q5S1Y',
+        branchId: 'branch-1',
+        cashierId: 'cashier-1',
+        registeredAccounts: [{ accountNumber: '0940395625', accountHolderName: 'Bereket Terefe' } as any],
+      });
+
+      assert.strictEqual(directCalled, false);
+      assert.strictEqual(payproofCalled, true);
+      assert.strictEqual(res.status, 'VERIFIED');
+      assert.strictEqual(res.amountExtracted, 250);
     });
   });
 });

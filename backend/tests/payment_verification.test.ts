@@ -510,14 +510,14 @@ describe('Manual Payment Submission + Automatic Verification', () => {
     const cancelledRes = await verifyAndApplyBillingPayment({
       organizationId: orgId,
       userId,
-      provider: 'TELEBIRR',
-      proofText: 'TB00000004',
+      provider: 'CBE',
+      proofText: 'FT00000004',
       purchaseIntentId: intentRes.intent.id,
       now: new Date(t0.getTime() + 60_000),
       verifierFn: async () => ({
         status: 'VERIFIED',
         amountExtracted: 250,
-        receiverAccount: '0911223344',
+        receiverAccount: '1000554433221',
         date: new Date(t0.getTime() + 30_000),
         transactionStatus: 'Cancelled',
       }),
@@ -566,14 +566,14 @@ describe('Manual Payment Submission + Automatic Verification', () => {
     const completed = await verifyAndApplyBillingPayment({
       organizationId: orgId,
       userId,
-      provider: 'TELEBIRR',
-      proofText: 'Your transaction number is TB26UNDER002',
+      provider: 'CBE',
+      proofText: 'Your Ref No is FT26UNDER002',
       purchaseIntentId: intentRes.intent.id,
       now: new Date(t0.getTime() + 120_000),
       verifierFn: async () => ({
         status: 'VERIFIED',
         amountExtracted: 270,
-        receiverAccount: '2519****3344',
+        receiverAccount: '1000****3221',
         date: new Date(t0.getTime() + 90_000),
       }),
     });
@@ -651,8 +651,8 @@ describe('Manual Payment Submission + Automatic Verification', () => {
       userId,
       kind: 'TOPUP_PACK',
       targetCode: 'PACK_500',
-      provider: 'TELEBIRR',
-      proofText: 'TB26RETRYWIN1',
+      provider: 'CBE',
+      proofText: 'FT26RETRYWIN1',
       now: new Date(t0.getTime() + 60 * 60_000),
       verifierFn: async () => ({ status: 'FAILED_UPSTREAM', amountExtracted: 0 }),
     });
@@ -662,7 +662,7 @@ describe('Manual Payment Submission + Automatic Verification', () => {
       async () => ({
         status: 'VERIFIED',
         amountExtracted: 500,
-        receiverAccount: '2519****3344',
+        receiverAccount: '1000****3221',
         date: new Date(t0.getTime() + 61 * 60_000),
       }),
       new Date(t0.getTime() + 65 * 60_000)
@@ -988,5 +988,39 @@ describe('Manual Payment Submission + Automatic Verification', () => {
     assert.equal(recovered.ok, true);
     assert.equal(recovered.statusCode, 200);
     assert.equal(recovered.balance?.planCode, 'BASIC');
+  });
+
+  it('enforces CBE-only billing payments and excludes Telebirr from platform billing accounts', async () => {
+    const { getPlatformBillingAccounts } = await import('../src/config/plans');
+    const accounts = getPlatformBillingAccounts();
+    assert.equal(accounts.length, 1);
+    assert.equal(accounts[0]?.provider, 'CBE');
+
+    const rejectedDirectTelebirr = await verifyAndApplyBillingPayment({
+      organizationId: 'org-cbe-only',
+      userId: 'user-cbe-only',
+      kind: 'SUBSCRIPTION',
+      targetCode: 'BASIC',
+      billingCycleMonths: 1,
+      provider: 'TELEBIRR',
+      proofText: 'https://transactioninfo.ethiotelecom.et/receipt/DL484Q5S1Y',
+    });
+    assert.equal(rejectedDirectTelebirr.ok, false);
+    assert.equal(rejectedDirectTelebirr.statusCode, 400);
+    assert.equal(rejectedDirectTelebirr.code, 'PROVIDER_NOT_SUPPORTED');
+
+    const rejectedPastedTelebirrSms = await verifyAndApplyBillingPayment({
+      organizationId: 'org-cbe-only',
+      userId: 'user-cbe-only',
+      kind: 'SUBSCRIPTION',
+      targetCode: 'BASIC',
+      billingCycleMonths: 1,
+      provider: 'CBE',
+      proofText:
+        'Dear SADA You have transferred ETB 250.00 to bereket TEREFE. https://transactioninfo.ethiotelecom.et/receipt/DL484Q5S1Y',
+    });
+    assert.equal(rejectedPastedTelebirrSms.ok, false);
+    assert.equal(rejectedPastedTelebirrSms.statusCode, 400);
+    assert.equal(rejectedPastedTelebirrSms.code, 'PROVIDER_NOT_SUPPORTED');
   });
 });

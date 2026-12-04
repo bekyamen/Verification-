@@ -26,6 +26,11 @@ import { notifyAdminsOnCashierVerification } from './notification.service';
 import prisma from '../utils/prisma';
 import { Prisma } from '@prisma/client';
 import sharp from 'sharp';
+import {
+  directTelebirrAvailable,
+  recordDirectTelebirrFailure,
+  recordDirectTelebirrSuccess,
+} from './verifyTelebirr';
 import logger from '../utils/logger';
 import { buildDuplicateMessage } from '../utils/duplicateFormatter';
 import {
@@ -422,32 +427,12 @@ function firstUsable<T>(ps: Promise<T | null>[], ok: (v: T) => boolean): Promise
   });
 }
 
-// ── Circuit Breaker for direct Ethio Telecom portal fetching ──────────────────
-let telebirrDirectNetFailures = 0;
-let telebirrDirectPausedUntil = 0;
-
-export function recordDirectTelebirrFailure(): void {
-  if (++telebirrDirectNetFailures >= 3) {
-    telebirrDirectPausedUntil = Date.now() + 5 * 60_000;
-    telebirrDirectNetFailures = 0;
-    logger.warn('[Telebirr] Direct portal unreachable 3x in a row — pausing direct fetch for 5 minutes');
-  }
-}
-
-export function recordDirectTelebirrSuccess(): void {
-  telebirrDirectNetFailures = 0;
-}
-
-export function directTelebirrAvailable(): boolean {
-  if (process.env.TELEBIRR_DIRECT_ENABLED === 'false') return false;
-  // If running on Render/cloud without an HTTP proxy, direct Ethio Telecom portal is firewalled (ECONNABORTED)
-  const isCloudWithoutProxy =
-    !process.env.TELEBIRR_PROXY_URL &&
-    (Boolean(process.env.RENDER) || Boolean(process.env.RENDER_EXTERNAL_URL)) &&
-    process.env.TELEBIRR_DIRECT_ENABLED !== 'true';
-  if (isCloudWithoutProxy) return false;
-  return Date.now() >= telebirrDirectPausedUntil;
-}
+// Shared Telebirr direct portal circuit breaker lives in verifyTelebirr.ts
+export {
+  directTelebirrAvailable,
+  recordDirectTelebirrFailure,
+  recordDirectTelebirrSuccess,
+};
 
 /**
  * Ultra-fast provider pre-detector (< 25ms).

@@ -106,9 +106,9 @@ export async function submitPaymentAndApply(
 // Legacy helper retained only for internal reference
 async function _legacySubmitPaymentAndApply(input: SubmitPaymentInput): Promise<SubmitPaymentResult> {
   const now = input.now ?? new Date();
-  const provider = String(input.provider || '').trim().toUpperCase() as 'CBE' | 'TELEBIRR';
-  if (provider !== 'CBE' && provider !== 'TELEBIRR') {
-    return { ok: false, statusCode: 400, code: 'INVALID_PROVIDER', error: 'Payment provider must be CBE or TELEBIRR.' };
+  const provider = String(input.provider || 'CBE').trim().toUpperCase() as 'CBE' | 'TELEBIRR';
+  if (provider !== 'CBE') {
+    return { ok: false, statusCode: 400, code: 'PROVIDER_NOT_SUPPORTED', error: 'Payments are accepted via Commercial Bank of Ethiopia (CBE) only.' };
   }
 
   const txnReference = String(input.txnReference || '').trim().toUpperCase();

@@ -173,7 +173,6 @@ export function registerBillingWizard(
     const intent = intentRes.intent;
     const accounts = intentRes.accounts;
     const cbeAcc = accounts.find((a) => a.provider === 'CBE');
-    const tbAcc = accounts.find((a) => a.provider === 'TELEBIRR');
     const pkgLabel =
       kind === 'SUBSCRIPTION'
         ? `${getPlanDefinition(targetCode)?.name || targetCode} (${cycle} month${cycle > 1 ? 's' : ''})`
@@ -188,6 +187,7 @@ export function registerBillingWizard(
         targetCode,
         billingCycleMonths: cycle,
         requiredAmountEtb: intent.requiredAmountEtb,
+        provider: 'CBE',
         lang,
         expiresAt: Date.now() + 60 * 60 * 1000,
       });
@@ -196,7 +196,7 @@ export function registerBillingWizard(
     const msgLines = [
       `🧾 <b>${escapeHtml(pkgLabel)} — ${intent.requiredAmountEtb.toLocaleString('en-US')} ETB</b>`,
       '',
-      `<b>Pay to one of these accounts only</b>`,
+      `<b>Pay via Commercial Bank of Ethiopia (CBE) only</b>`,
       '',
       cbeAcc
         ? [
@@ -205,29 +205,20 @@ export function registerBillingWizard(
             `Account name: ${escapeHtml(cbeAcc.accountHolderName)}`,
           ].join('\n')
         : '',
-      cbeAcc && tbAcc ? '' : '',
-      tbAcc
-        ? [
-            `📱 <b>Telebirr</b>`,
-            `Phone number: <code>${escapeHtml(tbAcc.accountNumber)}</code>`,
-            `Account name: ${escapeHtml(tbAcc.accountHolderName)}`,
-          ].join('\n')
-        : '',
       '',
       `<b>How to pay</b>`,
-      `• Send the exact amount of your plan or top-up pack to one of the accounts above.`,
-      `• Return here and choose CBE or Telebirr below, whichever you paid with.`,
-      `• Enter the reference number or paste the confirmation SMS, and we will verify your payment automatically. Payments sent to any other account cannot be verified.`,
+      `• Send the exact amount of your plan or top-up pack to our CBE account above.`,
+      `• Paste your CBE confirmation SMS or type the transaction reference (e.g. FT26...) right here to verify automatically.`,
+      `• Payments sent to any other account cannot be verified.`,
       lang !== 'en'
-        ? `\n<i>ክፍያውን ከላይ ወደተጠቀሱት ሂሳቦች ብቻ ከላኩ በኋላ የከፈሉበትን መንገድ (CBE ወይም Telebirr) ይምረጡ።</i>`
+        ? `\n<i>ክፍያውን ከላይ ወደተጠቀሰው የCBE ሂሳብ ብቻ ከላኩ በኋላ የማረጋገጫ SMS ወይም FT ቁጥር እዚህ ይላኩ።</i>`
         : '',
     ]
       .filter((l) => l !== '')
       .join('\n');
 
     const kb = new InlineKeyboard()
-      .text('🏦 CBE', `buy_prov:${intent.id}:CBE`)
-      .text('📱 Telebirr', `buy_prov:${intent.id}:TELEBIRR`)
+      .text('🏦 Submit CBE Proof', `buy_prov:${intent.id}:CBE`)
       .row()
       .text('❌ Cancel', `buy_cancel:${intent.id}`);
 
@@ -239,7 +230,12 @@ export function registerBillingWizard(
     await ctx.answerCallbackQuery().catch(() => {});
     const chatId = ctx.chat?.id;
     const intentId = ctx.match[1];
-    const provider = ctx.match[2].toUpperCase() as 'CBE' | 'TELEBIRR';
+    const requestedProvider = ctx.match[2].toUpperCase();
+    if (requestedProvider !== 'CBE') {
+      await ctx.reply('❌ Payments are accepted via Commercial Bank of Ethiopia (CBE) only.');
+      return;
+    }
+    const provider = 'CBE' as const;
     const userCtx = await deps.resolveUserContext(ctx.from?.id);
     if (!userCtx || !chatId) {
       await ctx.reply('⚠️ Please link/register your account first using /start.');
@@ -296,7 +292,7 @@ export function registerBillingWizard(
       await ctx.reply(
         `❌ <b>Usage:</b>\n` +
           `<code>/pay CBE PACK_250 FT26300XXXXX</code>\n` +
-          `<code>/pay TELEBIRR BASIC 3 [paste confirmation SMS]</code>\n` +
+          `<code>/pay CBE BASIC 1 [paste confirmation SMS]</code>\n` +
           `Or run /buy to start a guided checkout.`,
         { parse_mode: 'HTML' }
       );
@@ -304,8 +300,8 @@ export function registerBillingWizard(
     }
 
     const provider = tokens[0].toUpperCase();
-    if (provider !== 'CBE' && provider !== 'TELEBIRR') {
-      await ctx.reply('❌ Please select a provider first (<b>CBE</b> or <b>TELEBIRR</b>).', { parse_mode: 'HTML' });
+    if (provider !== 'CBE') {
+      await ctx.reply('❌ Payments are accepted via <b>Commercial Bank of Ethiopia (CBE)</b> only.', { parse_mode: 'HTML' });
       return;
     }
 
@@ -473,15 +469,7 @@ export async function handlePendingBillingProofText(ctx: Context): Promise<boole
     pendingProofByChat.delete(chatId);
     return false;
   }
-  if (!session.provider) {
-    const kb = new InlineKeyboard()
-      .text('🏦 CBE', `buy_prov:${session.purchaseIntentId || 'intent'}:CBE`)
-      .text('📱 Telebirr', `buy_prov:${session.purchaseIntentId || 'intent'}:TELEBIRR`)
-      .row()
-      .text('❌ Cancel', `buy_cancel:${session.purchaseIntentId || 'intent'}`);
-    await ctx.reply('⚠️ Please select a provider first (CBE or Telebirr).', { reply_markup: kb });
-    return true;
-  }
+  const activeProvider = session.provider === 'CBE' ? 'CBE' : 'CBE';
 
   await ctx.reply('⏳ Verifying your payment automatically...');
   const res = await submitPaymentAndApply({
@@ -490,7 +478,7 @@ export async function handlePendingBillingProofText(ctx: Context): Promise<boole
     kind: session.kind,
     targetCode: session.targetCode,
     billingCycleMonths: session.billingCycleMonths,
-    provider: session.provider,
+    provider: activeProvider,
     proofText: text,
     purchaseIntentId: session.purchaseIntentId,
   });

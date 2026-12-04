@@ -29,7 +29,7 @@ const submitPaymentSchema = z
     kind: z.enum(['SUBSCRIPTION', 'PLAN', 'TOPUP_PACK']).optional(),
     targetCode: z.string().trim().min(2).max(40).optional(),
     billingCycleMonths: z.union([z.literal(1), z.literal(3), z.literal(12)]).optional(),
-    provider: z.enum(['CBE', 'TELEBIRR']),
+    provider: z.enum(['CBE', 'TELEBIRR']).default('CBE'),
     txnReference: z.string().trim().max(1000).optional(),
     proofText: z.string().trim().max(2000).optional(),
     purchaseIntentId: z.string().uuid().optional(),
@@ -224,6 +224,14 @@ export const postSubmitBillingPayment = async (req: AuthenticatedRequest, res: R
     const parsed = submitPaymentSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid payment payload' });
+      return;
+    }
+
+    if (parsed.data.provider !== 'CBE') {
+      res.status(400).json({
+        error: 'Payments are currently accepted via Commercial Bank of Ethiopia (CBE) only.',
+        code: 'PROVIDER_NOT_SUPPORTED',
+      });
       return;
     }
 

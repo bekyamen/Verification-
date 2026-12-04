@@ -147,7 +147,7 @@ export function getPlanPriceEtb(code: PlanCode, cycleMonths: BillingCycleMonths)
 }
 
 export interface PlatformBillingAccount {
-  provider: 'CBE' | 'TELEBIRR';
+  provider: 'CBE';
   accountNumber: string;
   accountHolderName: string;
 }
@@ -158,12 +158,6 @@ export function getPlatformBillingAccounts(): PlatformBillingAccount[] {
   const cbeHolder = (process.env.BILLING_CBE_HOLDER ?? 'Bereket Terefe').trim();
   if (cbeAcc) {
     accounts.push({ provider: 'CBE', accountNumber: cbeAcc, accountHolderName: cbeHolder });
-  }
-
-  const tbAcc = (process.env.BILLING_TELEBIRR_ACCOUNT ?? '0940395625').trim();
-  const tbHolder = (process.env.BILLING_TELEBIRR_HOLDER ?? 'Bereket Terefe').trim();
-  if (tbAcc) {
-    accounts.push({ provider: 'TELEBIRR', accountNumber: tbAcc, accountHolderName: tbHolder });
   }
 
   return accounts;

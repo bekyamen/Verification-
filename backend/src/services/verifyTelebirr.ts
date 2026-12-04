@@ -396,6 +396,7 @@ export async function _verifyTelebirr(reference: string): Promise<TelebirrReceip
     const wrappedErr = new Error(err.message || 'Failed to fetch Telebirr receipt.');
     wrappedErr.name = 'TelebirrVerificationError';
     (wrappedErr as any).statusCode = err.statusCode ?? 502;
+    (wrappedErr as any).isNetworkBlocked = Boolean(err.isNetworkBlocked);
     throw wrappedErr;
   }
 
@@ -443,6 +444,32 @@ export async function _verifyTelebirr(reference: string): Promise<TelebirrReceip
 export async function verifyTelebirr(reference: string): Promise<TelebirrReceipt | null> {
   const ref = reference.trim();
   return telebirrCache.getOrFetch(ref, () => _verifyTelebirr(ref).then(r => r ?? null));
+}
+
+// ── Circuit Breaker for direct Ethio Telecom portal fetching ──────────────────
+let telebirrDirectNetFailures = 0;
+let telebirrDirectPausedUntil = 0;
+
+export function recordDirectTelebirrFailure(): void {
+  if (++telebirrDirectNetFailures >= 3) {
+    telebirrDirectPausedUntil = Date.now() + 5 * 60_000;
+    telebirrDirectNetFailures = 0;
+    logger.warn('[Telebirr] Direct portal unreachable 3x in a row — pausing direct fetch for 5 minutes');
+  }
+}
+
+export function recordDirectTelebirrSuccess(): void {
+  telebirrDirectNetFailures = 0;
+}
+
+export function directTelebirrAvailable(): boolean {
+  if (process.env.TELEBIRR_DIRECT_ENABLED === 'false') return false;
+  const isCloudWithoutProxy =
+    !process.env.TELEBIRR_PROXY_URL &&
+    (Boolean(process.env.RENDER) || Boolean(process.env.RENDER_EXTERNAL_URL)) &&
+    process.env.TELEBIRR_DIRECT_ENABLED !== 'true';
+  if (isCloudWithoutProxy) return false;
+  return Date.now() >= telebirrDirectPausedUntil;
 }
 
 /**

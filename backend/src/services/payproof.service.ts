@@ -117,6 +117,7 @@ export interface VerifyPayProofOptions {
   maxAgeHours?: number;
   timeoutMs?: number;
   pollIntervalMs?: number;
+  qrPayload?: string;
   onProgress?: (stage: string) => void;
 }
 
@@ -701,7 +702,8 @@ export async function verifyTelebirrReceiptWithPayProof(
     const { verificationId, initialStatus, requestId: uploadReqId } = await uploadReceiptToPayProof(
       imageBuffer,
       filename,
-      mimetype
+      mimetype,
+      options?.qrPayload
     );
 
     // Step 2: Poll status until complete
@@ -773,6 +775,7 @@ export async function verifyWithPayproof(
 ): Promise<PayproofResult> {
   const result = await verifyTelebirrReceiptWithPayProof(image, 'receipt.jpg', 'image/jpeg', {
     ...options,
+    qrPayload: qrPayload ?? options?.qrPayload,
   });
 
   return {
@@ -780,5 +783,104 @@ export async function verifyWithPayproof(
     status: result.status,
     raw: result.raw || result,
   };
+}
+
+function extractCleanTelebirrReference(input: string): string {
+  const trimmed = (input || '').trim();
+  const urlMatch = trimmed.match(/transactioninfo\.ethiotelecom\.et\/receipt\/([A-Za-z0-9]+)/i);
+  if (urlMatch?.[1]) {
+    return urlMatch[1].toUpperCase();
+  }
+  return trimmed.toUpperCase();
+}
+
+async function renderTelebirrReferenceImage(cleanRef: string, receiptUrl: string): Promise<Buffer> {
+  const svg = [
+    '<svg xmlns="http://www.w3.org/2000/svg" width="840" height="320">',
+    '<rect width="100%" height="100%" fill="#ffffff"/>',
+    '<text x="40" y="70" font-family="DejaVu Sans, Arial, sans-serif" font-size="28" font-weight="bold" fill="#111111">ethio telecom - telebirr Receipt</text>',
+    `<text x="40" y="135" font-family="DejaVu Sans, Arial, sans-serif" font-size="24" fill="#111111">Transaction Reference: ${cleanRef}</text>`,
+    `<text x="40" y="195" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" fill="#333333">${receiptUrl}</text>`,
+    '</svg>',
+  ].join('');
+
+  return sharp(Buffer.from(svg)).jpeg({ quality: 92 }).toBuffer();
+}
+
+/**
+ * Verifies a Telebirr transaction reference / SMS link via PayProof when direct
+ * outbound access to transactioninfo.ethiotelecom.et is unavailable.
+ * Only embeds the canonical reference & official Ethio Telecom receipt URL so
+ * all verified amounts/accounts come strictly from PayProof's live Ethio Telecom lookup.
+ */
+export async function verifyTelebirrReferenceViaPayProof(
+  txnReference: string,
+  options?: VerifyPayProofOptions
+): Promise<PayProofVerificationResult> {
+  const cleanRef = extractCleanTelebirrReference(txnReference);
+  if (!/^[A-Z0-9]{6,25}$/.test(cleanRef)) {
+    return {
+      success: false,
+      verified: false,
+      status: 'INVALID_RECEIPT',
+      code: 'INVALID_REFERENCE',
+      provider: 'TELEBIRR',
+      reference: cleanRef,
+      txnReference: cleanRef,
+      amount: 0,
+      settledAmount: 0,
+      currency: 'ETB',
+      message: 'Invalid Telebirr transaction reference format.',
+    };
+  }
+
+  const receiptUrl = `https://transactioninfo.ethiotelecom.et/receipt/${encodeURIComponent(cleanRef)}`;
+  const imageBuffer = await renderTelebirrReferenceImage(cleanRef, receiptUrl);
+
+  const result = await verifyTelebirrReceiptWithPayProof(
+    imageBuffer,
+    `telebirr-${cleanRef}.jpg`,
+    'image/jpeg',
+    {
+      ...options,
+      qrPayload: receiptUrl,
+    }
+  );
+
+  // Never trust reference lookup unless PayProof actually verified against the official Ethio Telecom link.
+  const raw = result.raw;
+  const linkStatus = String(raw?.ai_extracted_data?.step1_link_verification?.status ?? '').toLowerCase();
+  const hasOfficialLinkData = Boolean(
+    raw?.pdf_link_data?.settled_amount ||
+    raw?.link_receipt_data?.settled_amount ||
+    raw?.step1_link_data?.settled_amount ||
+    linkStatus === 'verified'
+  );
+
+  if (result.verified && !hasOfficialLinkData) {
+    logger.warn(`[PayProof] Rejecting Telebirr reference ${cleanRef}: missing official Ethio Telecom link verification data`);
+    return {
+      ...result,
+      success: false,
+      verified: false,
+      status: 'INVALID_RECEIPT',
+      code: 'LINK_VERIFICATION_MISSING',
+      message: 'Telebirr receipt link could not be verified with Ethio Telecom.',
+    };
+  }
+
+  if (result.verified && result.reference && result.reference.toUpperCase() !== cleanRef) {
+    logger.warn(`[PayProof] Reference mismatch: requested ${cleanRef}, PayProof returned ${result.reference}`);
+    return {
+      ...result,
+      success: false,
+      verified: false,
+      status: 'INVALID_RECEIPT',
+      code: 'REFERENCE_MISMATCH',
+      message: `Transaction reference mismatch: expected ${cleanRef}, got ${result.reference}.`,
+    };
+  }
+
+  return result;
 }
 
