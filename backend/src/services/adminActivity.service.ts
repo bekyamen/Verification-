@@ -521,7 +521,7 @@ function attributeCreditsToUsers(
 
 export async function getUsersActivityReport(
   query: ActivityQueryInput = {},
-  deps: { db?: any; now?: Date } = {}
+  deps: { db?: typeof prisma; now?: Date } = {}
 ): Promise<UsersActivityReportResult> {
   const db = deps.db ?? prisma;
   const now = deps.now ?? new Date();
@@ -565,7 +565,6 @@ export async function getUsersActivityReport(
     db.verificationRecord.findMany({
       where: {
         createdAt: { gte: win.windowStart, lte: win.windowEnd },
-        cashierId: { not: null },
       },
       select: {
         id: true,
@@ -580,7 +579,6 @@ export async function getUsersActivityReport(
     }),
     db.verificationRecord.groupBy({
       by: ['cashierId'],
-      where: { cashierId: { not: null } },
       _max: { createdAt: true },
       _count: { _all: true },
     }),
@@ -687,7 +685,7 @@ export async function getUsersActivityReport(
 export async function getUserActivityDetail(
   userId: string,
   query: Pick<ActivityQueryInput, 'range' | 'startDate' | 'endDate'> = {},
-  deps: { db?: any; now?: Date } = {}
+  deps: { db?: typeof prisma; now?: Date } = {}
 ): Promise<UserActivityDetailResult | null> {
   const db = deps.db ?? prisma;
   const now = deps.now ?? new Date();
@@ -722,7 +720,7 @@ export async function getUserActivityDetail(
 
   const tgStr = resolveTelegramString(user);
   const ledgerOrFilters: any[] = [{ userId: user.id }];
-  if (tgStr) {
+  if (tgStr && /^-?\d+$/.test(tgStr)) {
     ledgerOrFilters.push({ telegramUserId: BigInt(tgStr) });
   }
 

@@ -16,7 +16,7 @@ function buildMockDb(fixtures: {
   users: any[];
   records: any[];
   ledgers: any[];
-}) {
+}): any {
   return {
     user: {
       findMany: async () => fixtures.users,
