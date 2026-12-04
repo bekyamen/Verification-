@@ -123,7 +123,7 @@ async function _legacySubmitPaymentAndApply(input: SubmitPaymentInput): Promise<
   if (input.kind === 'SUBSCRIPTION') {
     const plan = getPlanDefinition(input.targetCode);
     if (!plan || plan.code === 'FREE') {
-      return { ok: false, statusCode: 400, code: 'INVALID_PLAN', error: 'Select a valid paid plan (LITE, BASIC, or BUSINESS).' };
+      return { ok: false, statusCode: 400, code: 'INVALID_PLAN', error: 'Select a valid paid plan (BASIC or BUSINESS).' };
     }
     const price = getPlanPriceEtb(plan.code, cycleMonths);
     if (price === null || price <= 0) {

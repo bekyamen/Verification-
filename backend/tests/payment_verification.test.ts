@@ -892,7 +892,7 @@ describe('Manual Payment Submission + Automatic Verification', () => {
       organizationId: orgId,
       userId,
       kind: 'SUBSCRIPTION',
-      targetCode: 'LITE',
+      targetCode: 'BASIC',
       billingCycleMonths: 1,
       now: t0,
     });
@@ -901,7 +901,7 @@ describe('Manual Payment Submission + Automatic Verification', () => {
       organizationId: orgId,
       userId,
       kind: 'SUBSCRIPTION',
-      targetCode: 'LITE',
+      targetCode: 'BASIC',
       billingCycleMonths: 1,
       now: new Date(t0.getTime() + 20 * 60_000),
     });
@@ -917,7 +917,7 @@ describe('Manual Payment Submission + Automatic Verification', () => {
         organizationId: orgId,
         userId,
         kind: 'SUBSCRIPTION',
-        targetCode: 'LITE',
+        targetCode: 'BASIC',
         billingCycleMonths: 1,
         provider: 'CBE',
         proofText: `FT26LOCKED0${i}`,
@@ -931,12 +931,12 @@ describe('Manual Payment Submission + Automatic Verification', () => {
         organizationId: orgId,
         userId,
         kind: 'SUBSCRIPTION',
-        targetCode: 'LITE',
+        targetCode: 'BASIC',
         billingCycleMonths: 1,
         amountEtb: 0,
-        requiredAmountEtb: 150,
+        requiredAmountEtb: 250,
         provider: 'CBE',
-        txnReference: 'V2-HFHCXONPNN6XWCKSWWLW',
+        txnReference: 'V2-HFHCXONPNN6XWCksWwlW'.toUpperCase(),
         receiverAccount: '1********3221',
         status: 'REJECTED',
         verificationResult: 'PAYMENT_BEFORE_PURCHASE',
@@ -947,7 +947,7 @@ describe('Manual Payment Submission + Automatic Verification', () => {
       organizationId: orgId,
       userId,
       kind: 'SUBSCRIPTION',
-      targetCode: 'LITE',
+      targetCode: 'BASIC',
       billingCycleMonths: 1,
       provider: 'CBE',
       proofText: sms,
@@ -955,7 +955,7 @@ describe('Manual Payment Submission + Automatic Verification', () => {
       now: new Date('2026-12-02T19:28:00.000Z'),
       verifierFn: async ({ txnReference }) => ({
         status: 'VERIFIED',
-        amountExtracted: 200,
+        amountExtracted: 250,
         receiverAccount: '1**3221',
         date: dateOnly, // 2026-12-02T00:00:00.000Z same-day midnight processingDate
         reference: txnReference,
@@ -964,6 +964,6 @@ describe('Manual Payment Submission + Automatic Verification', () => {
 
     assert.equal(recovered.ok, true);
     assert.equal(recovered.statusCode, 200);
-    assert.equal(recovered.balance?.planCode, 'LITE');
+    assert.equal(recovered.balance?.planCode, 'BASIC');
   });
 });

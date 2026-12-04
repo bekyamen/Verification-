@@ -91,7 +91,7 @@ const grantSchema = z.object({
 
 const adminPlanSchema = z.object({
   organizationId: z.string().min(1),
-  planCode: z.enum(['FREE', 'LITE', 'BASIC', 'BUSINESS']),
+  planCode: z.enum(['FREE', 'BASIC', 'BUSINESS']),
   billingCycleMonths: z.union([z.literal(1), z.literal(3), z.literal(12)]).optional(),
 });
 

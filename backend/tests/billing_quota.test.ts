@@ -401,6 +401,7 @@ describe('Plans, Usage Limits & Top-Up Billing System', () => {
     assert.doesNotMatch(apiMsg, /per verification|\/verification|ETB each/i);
     assert.doesNotMatch(tgMsg, /per verification|\/verification|ETB each/i);
     assert.equal((catalog as any).payproofCostEtb, undefined);
+    assert.deepEqual(catalog.plans.map((p) => p.code), ['FREE', 'BASIC', 'BUSINESS']);
   });
 
   it('does NOT count failed checks (FAILED_UPSTREAM, UNSUPPORTED_BANK, pre-bank missing accounts)', async () => {
@@ -515,7 +516,7 @@ describe('Plans, Usage Limits & Top-Up Billing System', () => {
         periodStart: past,
         periodEnd: resetDue,
         monthlyResetAt: resetDue,
-        pendingPlanCode: 'LITE',
+        pendingPlanCode: 'FREE',
         pendingBillingCycleMonths: 1,
       },
     });
@@ -524,8 +525,8 @@ describe('Plans, Usage Limits & Top-Up Billing System', () => {
     assert.equal(jobRes.processed, 1);
 
     const updated = db.state.subscriptions.get(orgId);
-    assert.equal(updated.planCode, 'LITE');
-    assert.equal(updated.monthlyAllowance, 200);
+    assert.equal(updated.planCode, 'FREE');
+    assert.equal(updated.monthlyAllowance, 15);
     assert.equal(updated.usedInPeriod, 0);
     assert.equal(updated.carriedOver, 0);
     assert.equal(updated.pendingPlanCode, null);

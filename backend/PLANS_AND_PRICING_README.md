@@ -7,7 +7,6 @@ This guide explains how to configure subscription plans, top-up packs, billing a
 | Plan | Monthly Limit | 1 Month | 3 Months | 1 Year |
 | --- | --- | --- | --- | --- |
 | `FREE` | 15 verifications/month | 0 ETB | — | — |
-| `LITE` | 200 verifications/month | 150 ETB | — | — |
 | `BASIC` | 400 verifications/month | 250 ETB | 675 ETB | 2,400 ETB |
 | `BUSINESS` | 1,000 verifications/month | 500 ETB | 1,350 ETB | 4,800 ETB |
 
@@ -21,8 +20,6 @@ Top-up packs (minimum 250 ETB):
 ```env
 # Plan Limits & Prices (ETB)
 PLAN_FREE_LIMIT=15
-PLAN_LITE_LIMIT=200
-PLAN_LITE_PRICE_1M=150
 
 PLAN_BASIC_LIMIT=400
 PLAN_BASIC_PRICE_1M=250

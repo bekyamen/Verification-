@@ -67,10 +67,9 @@ function buildCatalogKeyboard(): InlineKeyboard {
   const plans = getPlansConfig();
   const packs = getTopupPacksConfig();
   const kb = new InlineKeyboard()
-    .text(`Lite (${plans.LITE.pricesEtb[1]} ETB)`, 'buy_pick:SUBSCRIPTION:LITE:1')
     .text(`Basic 1m (${plans.BASIC.pricesEtb[1]} ETB)`, 'buy_pick:SUBSCRIPTION:BASIC:1')
-    .row()
     .text(`Basic 3m (${plans.BASIC.pricesEtb[3]} ETB)`, 'buy_pick:SUBSCRIPTION:BASIC:3')
+    .row()
     .text(`Basic 12m (${plans.BASIC.pricesEtb[12]} ETB)`, 'buy_pick:SUBSCRIPTION:BASIC:12')
     .row()
     .text(`Business 1m (${plans.BUSINESS.pricesEtb[1]} ETB)`, 'buy_pick:SUBSCRIPTION:BUSINESS:1')

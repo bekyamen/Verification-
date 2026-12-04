@@ -6,7 +6,7 @@
  *  - Public plan/pack serializers ONLY emit price (ETB) + number of verifications.
  */
 
-export type PlanCode = 'FREE' | 'LITE' | 'BASIC' | 'BUSINESS';
+export type PlanCode = 'FREE' | 'BASIC' | 'BUSINESS';
 export type BillingCycleMonths = 1 | 3 | 12;
 export type TopupPackCode = 'PACK_250' | 'PACK_500' | 'PACK_1000';
 
@@ -73,22 +73,11 @@ export function getPlansConfig(): Record<PlanCode, PlanDefinition> {
       pricesEtb: { 1: 0 },
       rolloverAllowed: false, // Free tier never rolls over
     },
-    LITE: {
-      code: 'LITE',
-      name: 'Lite',
-      nameAm: 'ላይት',
-      tierRank: 1,
-      monthlyLimit: intEnv('PLAN_LITE_LIMIT', 200),
-      pricesEtb: {
-        1: intEnv('PLAN_LITE_PRICE_1M', 150),
-      },
-      rolloverAllowed: isSubscriptionRolloverEnabled(),
-    },
     BASIC: {
       code: 'BASIC',
       name: 'Basic',
       nameAm: 'መሰረታዊ',
-      tierRank: 2,
+      tierRank: 1,
       monthlyLimit: intEnv('PLAN_BASIC_LIMIT', 400),
       pricesEtb: {
         1: intEnv('PLAN_BASIC_PRICE_1M', 250),
@@ -101,7 +90,7 @@ export function getPlansConfig(): Record<PlanCode, PlanDefinition> {
       code: 'BUSINESS',
       name: 'Business',
       nameAm: 'ቢዝነስ',
-      tierRank: 3,
+      tierRank: 2,
       monthlyLimit: intEnv('PLAN_BUSINESS_LIMIT', 1000),
       pricesEtb: {
         1: intEnv('PLAN_BUSINESS_PRICE_1M', 500),

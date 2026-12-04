@@ -12,7 +12,7 @@ import { verifyInitData } from './miniapp.controller';
 import prisma from '../utils/prisma';
 
 const changePlanSchema = z.object({
-  planCode: z.enum(['FREE', 'LITE', 'BASIC', 'BUSINESS']),
+  planCode: z.enum(['FREE', 'BASIC', 'BUSINESS']),
   billingCycleMonths: z.union([z.literal(1), z.literal(3), z.literal(12)]).optional(),
   initData: z.string().optional(),
 });

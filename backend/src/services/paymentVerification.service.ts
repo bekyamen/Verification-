@@ -172,7 +172,7 @@ function resolvePackagePrice(params: {
   if (normalizeKind(params.kind) === 'SUBSCRIPTION') {
     const plan = getPlanDefinition(params.targetCode);
     if (!plan || plan.code === 'FREE') {
-      return { ok: false, message: 'Select a valid paid plan (LITE, BASIC, or BUSINESS).' };
+      return { ok: false, message: 'Select a valid paid plan (BASIC or BUSINESS).' };
     }
     const cycleMonths = (params.billingCycleMonths ?? 1) as BillingCycleMonths;
     const price = getPlanPriceEtb(plan.code, cycleMonths);

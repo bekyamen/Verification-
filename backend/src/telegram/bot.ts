@@ -1260,7 +1260,7 @@ export function createBot(): Bot {
     }
     const args = ctx.match?.trim().split(/\s+/) ?? [];
     if (args.length < 2) {
-      await ctx.reply('Usage: `/admin_plan <phone|orgId> <FREE|LITE|BASIC|BUSINESS> [1|3|12]`', { parse_mode: 'MarkdownV2' });
+      await ctx.reply('Usage: `/admin_plan <phone|orgId> <FREE|BASIC|BUSINESS> [1|3|12]`', { parse_mode: 'MarkdownV2' });
       return;
     }
     const found = await adminLookupOrganization(args[0]);
