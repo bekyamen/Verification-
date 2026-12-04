@@ -735,7 +735,7 @@ function switchRefSubMode(mode) {
 
 function selectManualProvider(p) {
   const upper = String(p || '').toUpperCase();
-  _manualProvider = ['CBE', 'TELEBIRR', 'AWASH', 'BOA'].includes(upper) ? upper : '';
+  _manualProvider = ['CBE', 'CBE_BIRR', 'TELEBIRR', 'AWASH', 'DASHEN', 'BOA'].includes(upper) ? upper : '';
   haptic('selection');
   clearErrors(['vmanual-provider-err']);
   const sel = document.getElementById('vmanual-provider');
@@ -828,7 +828,7 @@ function renderVerifyRing(summary) {
     return;
   }
 
-  const colors = { TELEBIRR: '#00a6fb', CBE: '#f59e0b', BOA: '#a855f7' };
+  const colors = { TELEBIRR: '#00a6fb', CBE: '#f59e0b', CBE_BIRR: '#10b981', DASHEN: '#3b82f6', BOA: '#a855f7' };
   const entries = Object.entries(byProvider).filter(([, v]) => Number(v?.amount || 0) > 0);
 
   let html = `<circle cx="110" cy="110" r="${r}" fill="none" stroke="rgba(255,255,255,0.09)" stroke-width="17" stroke-linecap="round" stroke-dasharray="${arcSpan.toFixed(2)} ${C.toFixed(2)}" transform="rotate(-82 110 110)"></circle>`;
@@ -1266,6 +1266,14 @@ function classifyClientQrPayload(raw) {
     _stagedClientProvider = 'BOA';
     return 'Bank of Abyssinia receipt QR detected — tap Verify to check payment.';
   }
+  if (/cbepay1\.cbe\.com\.et\/aureceipt|cbe\s*birr|cbebirr/i.test(trimmed)) {
+    _stagedClientProvider = 'CBE_BIRR';
+    return 'CBE Birr QR detected — receipt will be verified via PayProof.';
+  }
+  if (/dashensuperapp\.com|dashenbank|dashen\s*bank/i.test(trimmed)) {
+    _stagedClientProvider = 'DASHEN';
+    return 'Dashen Bank QR detected — receipt will be verified via PayProof.';
+  }
   if (/cbe\.com\.et|apps\.cbe|mbreceipt|\bFT[A-Z0-9]{8,16}\b/i.test(trimmed)) {
     _stagedClientProvider = 'CBE';
     return 'CBE QR detected — reference will be taken from QR.';
@@ -1596,8 +1604,8 @@ function renderAccounts() {
     return;
   }
 
-  // Group by bank (CBE, Telebirr, Awash, BOA prioritized)
-  const grouped = { CBE: [], TELEBIRR: [], AWASH: [], BOA: [] };
+  // Group by bank (CBE, CBE Birr, Telebirr, Awash, Dashen, BOA prioritized)
+  const grouped = { CBE: [], CBE_BIRR: [], TELEBIRR: [], AWASH: [], DASHEN: [], BOA: [] };
   for (const acc of _accounts) {
     const b = acc.bankName || 'CBE';
     if (!grouped[b]) grouped[b] = [];
@@ -1606,8 +1614,10 @@ function renderAccounts() {
 
   const bankMetaMap = {
     CBE: { icon: '<img src="images/cbe-logo.png" alt="CBE" style="width:18px;height:18px;object-fit:contain;vertical-align:middle;" />', label: 'Commercial Bank of Ethiopia (CBE)' },
+    CBE_BIRR: { icon: '📱', label: 'CBE Birr' },
     TELEBIRR: { icon: '<img src="images/telebirr-logo.png" alt="Telebirr" style="width:18px;height:18px;object-fit:contain;vertical-align:middle;" />', label: 'Telebirr' },
     AWASH: { icon: '<img src="images/awash-logo.png" alt="Awash Bank" style="width:18px;height:18px;object-fit:contain;border-radius:50%;vertical-align:middle;" />', label: 'Awash Bank (Beta)' },
+    DASHEN: { icon: '🏦', label: 'Dashen Bank' },
     BOA: { icon: '<img src="images/boa-logo.png" alt="BOA" style="width:18px;height:18px;object-fit:contain;vertical-align:middle;" />', label: 'Bank of Abyssinia (BOA)' },
   };
 

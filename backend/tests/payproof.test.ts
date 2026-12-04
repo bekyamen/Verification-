@@ -897,7 +897,7 @@ describe('PayProof Telebirr Verification Service', () => {
       assert.strictEqual(mismatchRes.status, 'ACCOUNT_NOT_REGISTERED');
     });
 
-    it('strictly rejects CBE and Bank of Abyssinia (BOA) even when PayProof allows Telebirr and Awash', () => {
+    it('strictly rejects CBE and Bank of Abyssinia (BOA) even when PayProof allows Telebirr, Awash, Dashen, and CBE Birr', () => {
       for (const bankName of ['CBE', 'Commercial Bank of Ethiopia', 'BOA', 'Bank of Abyssinia']) {
         const res = validateAndParsePayProofData(
           {
@@ -907,11 +907,105 @@ describe('PayProof Telebirr Verification Service', () => {
             reference_number: 'FT2612345678',
             amount: 500,
           },
-          { allowedProviders: ['TELEBIRR', 'AWASH'] }
+          { allowedProviders: ['TELEBIRR', 'AWASH', 'DASHEN', 'CBE_BIRR'] }
         );
         assert.strictEqual(res.verified, false);
         assert.strictEqual(res.code, 'UNSUPPORTED_BANK');
       }
+    });
+
+    it('validates PayProof CBE Birr lookup response against registered CBE Birr wallet', () => {
+      const cbeBirrPayload: PayProofVerificationData = {
+        id: 261,
+        status: 'VERIFIED',
+        bank_name: 'CBE_BIRR',
+        reference_number: 'CBB9988771',
+        amount: '300' as any,
+        transaction_date: '2026-12-04T16:00:00Z',
+        to_account: '2519****5678',
+        to_name: 'ADDIS TRADING PLC',
+        from_name: 'MEKONNEN ABEBE',
+        step1_link_verified: true,
+        pdf_link_data: {
+          settled_amount: '300' as any,
+          reference_number: 'CBB9988771',
+          credit_account: '2519****5678',
+          to_name: 'ADDIS TRADING PLC',
+        },
+        ai_extracted_data: {
+          bank_name: 'CBE Birr',
+          step1_link_verification: { status: 'verified' },
+        },
+      };
+
+      const okRes = validateAndParsePayProofData(cbeBirrPayload, {
+        allowedProviders: ['TELEBIRR', 'AWASH', 'DASHEN', 'CBE_BIRR'],
+        registeredAccounts: [
+          { bankName: 'CBE_BIRR', accountNumber: '0912345678', accountHolderName: 'Addis Trading PLC' },
+        ],
+      });
+      assert.strictEqual(okRes.verified, true);
+      assert.strictEqual(okRes.status, 'VERIFIED');
+      assert.strictEqual(okRes.provider, 'CBE_BIRR');
+      assert.strictEqual(okRes.amount, 300);
+      assert.strictEqual(okRes.reference, 'CBB9988771');
+
+      const wrongWalletRes = validateAndParsePayProofData(cbeBirrPayload, {
+        allowedProviders: ['CBE_BIRR'],
+        registeredAccounts: [
+          { bankName: 'CBE_BIRR', accountNumber: '0999999999', accountHolderName: 'Other Merchant' },
+        ],
+      });
+      assert.strictEqual(wrongWalletRes.verified, false);
+      assert.strictEqual(wrongWalletRes.status, 'ACCOUNT_NOT_REGISTERED');
+    });
+
+    it('validates PayProof Dashen Bank lookup response against registered Dashen account', () => {
+      const dashenPayload: PayProofVerificationData = {
+        id: 260,
+        status: 'VERIFIED',
+        bank_name: 'DASHEN',
+        reference_number: '3102612040001234',
+        amount: '1500' as any,
+        service_fee: '5.0' as any,
+        transaction_date: '2026-12-04T15:00:00Z',
+        to_account: '5001******12',
+        to_name: 'ADDIS TRADING PLC',
+        from_name: 'ABRAHAM TESFAYE',
+        from_account: '5002******89',
+        step1_link_verified: true,
+        pdf_link_data: {
+          settled_amount: '1495' as any,
+          reference_number: '3102612040001234',
+          to_account: '5001******12',
+          to_name: 'ADDIS TRADING PLC',
+        },
+        ai_extracted_data: {
+          bank_name: 'Dashen Bank',
+          step1_link_verification: { status: 'verified' },
+        },
+      };
+
+      const okRes = validateAndParsePayProofData(dashenPayload, {
+        allowedProviders: ['TELEBIRR', 'AWASH', 'DASHEN'],
+        registeredAccounts: [
+          { bankName: 'DASHEN', accountNumber: '500123456712', accountHolderName: 'Addis Trading PLC' },
+        ],
+      });
+      assert.strictEqual(okRes.verified, true);
+      assert.strictEqual(okRes.status, 'VERIFIED');
+      assert.strictEqual(okRes.provider, 'DASHEN');
+      assert.strictEqual(okRes.amount, 1495);
+      assert.strictEqual(okRes.reference, '3102612040001234');
+
+      const wrongAccRes = validateAndParsePayProofData(dashenPayload, {
+        allowedProviders: ['DASHEN'],
+        registeredAccounts: [
+          { bankName: 'DASHEN', accountNumber: '500999999999', accountHolderName: 'Other Business' },
+        ],
+      });
+      assert.strictEqual(wrongAccRes.verified, false);
+      assert.strictEqual(wrongAccRes.status, 'ACCOUNT_NOT_REGISTERED');
     });
 
     it('pollPayProofVerification waits for official portal link_fetching instead of exiting early on is_duplicate', async () => {

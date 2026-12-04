@@ -80,7 +80,7 @@ export interface PayProofVerificationData {
   [key: string]: any;
 }
 
-export type PayProofProvider = 'TELEBIRR' | 'AWASH';
+export type PayProofProvider = 'TELEBIRR' | 'AWASH' | 'DASHEN' | 'CBE_BIRR';
 
 export interface PayProofVerificationResult {
   success: boolean;
@@ -403,7 +403,7 @@ export function validateAndParsePayProofData(
     ? options.allowedProviders
     : options?.expectedProvider
     ? [options.expectedProvider]
-    : ['TELEBIRR', 'AWASH'];
+    : ['TELEBIRR', 'AWASH', 'DASHEN', 'CBE_BIRR'];
 
   // ── Helper: Safe numeric parser for string or number values ─────────────────
   const parseNumeric = (val: any): number | undefined => {
@@ -419,7 +419,7 @@ export function validateAndParsePayProofData(
     return undefined;
   };
 
-  // ── 1. Bank Scope Check: TELEBIRR & AWASH ONLY (never CBE or BOA) ───────────
+  // ── 1. Bank Scope Check: TELEBIRR, AWASH, DASHEN & CBE_BIRR (never CBE or BOA)
   const rawBank = (
     data.bank_name ||
     data.bank ||
@@ -437,12 +437,23 @@ export function validateAndParsePayProofData(
     ''
   ).toLowerCase();
 
-  const isExcludedLocalBank = /\b(?:CBE|BOA)\b|COMMERCIAL\s*BANK|ABYSSINIA|DASHEN|ZEMEN|M-?PESA|SIINQEE/i.test(rawBank);
+  const isCbeBirr =
+    /\bCBE[_\s-]*BIRR\b/i.test(rawBank) ||
+    rawBank.includes('CBEBIRR') ||
+    linkUrlLower.includes('cbepay1.cbe.com.et');
+
+  const isExcludedLocalBank =
+    !isCbeBirr &&
+    /\b(?:CBE|BOA)\b|COMMERCIAL\s*BANK|ABYSSINIA|ZEMEN|M-?PESA|SIINQEE/i.test(rawBank);
 
   let detectedProvider: PayProofProvider | null = null;
-  if (!isExcludedLocalBank) {
+  if (isCbeBirr) {
+    detectedProvider = 'CBE_BIRR';
+  } else if (!isExcludedLocalBank) {
     if (rawBank.includes('AWASH') || linkUrlLower.includes('awashpay.awashbank.com')) {
       detectedProvider = 'AWASH';
+    } else if (rawBank.includes('DASHEN') || linkUrlLower.includes('dashen')) {
+      detectedProvider = 'DASHEN';
     } else if (
       rawBank.includes('TELEBIRR') ||
       rawBank.includes('ETHIO TELECOM') ||
@@ -496,12 +507,21 @@ export function validateAndParsePayProofData(
         (typeof data.admin_note === 'string' &&
           (data.admin_note.includes('ACCOUNT_NOT_CONFIGURED') || data.admin_note.includes('DUPLICATE')))));
 
+  const formatProviderLabel = (p: PayProofProvider) =>
+    p === 'AWASH'
+      ? 'Awash Bank'
+      : p === 'DASHEN'
+      ? 'Dashen Bank'
+      : p === 'CBE_BIRR'
+      ? 'CBE Birr'
+      : 'Telebirr';
+
   const statusUpper = (data.status || '').toUpperCase();
   if ((statusUpper === 'FAILED' || statusUpper === 'REJECTED') && !isUpstreamReceiptVerified) {
     const reason =
       data.failure_reason ||
       data.message ||
-      `${detectedProvider === 'AWASH' ? 'Awash Bank' : 'Telebirr'} receipt verification ${statusUpper.toLowerCase()}.`;
+      `${formatProviderLabel(detectedProvider)} receipt verification ${statusUpper.toLowerCase()}.`;
     return {
       success: false,
       verified: false,
@@ -564,26 +584,36 @@ export function validateAndParsePayProofData(
   const reference = getFirstNonEmpty(
     data.reference_number,
     data.pdf_link_data?.reference_number,
+    data.pdf_link_data?.transaction_reference,
+    data.pdf_link_data?.transfer_reference,
+    data.pdf_link_data?.receipt_number,
+    data.pdf_link_data?.order_id,
     data.link_receipt_data?.receipt_no,
     data.step1_link_data?.reference_number,
     data.ai_extracted_data?.reference_number,
+    data.ai_extracted_data?.transaction_reference,
+    data.ai_extracted_data?.receipt_number,
     data.ai_extracted_data?.telebirr_transaction_number
   ) || '';
 
-  // Parties: prioritize official Ethio Telecom link receipt data, and short display name from receipt
+  // Parties: prioritize official link/portal receipt data
   const receiverAccount = getFirstNonEmpty(
     data.pdf_link_data?.to_account,
     data.to_account,
+    data.pdf_link_data?.receiver_account,
+    data.pdf_link_data?.credit_account,
     data.pdf_link_data?.credited_party_account_no,
     data.link_receipt_data?.credited_party_account_no,
     data.step1_link_data?.to_account,
-    data.ai_extracted_data?.to_account
+    data.ai_extracted_data?.to_account,
+    data.ai_extracted_data?.credit_account
   );
 
   const receiverName = getFirstNonEmpty(
     data.to_name,
     data.pdf_link_data?.to_name,
     data.pdf_link_data?.recipient_name,
+    data.pdf_link_data?.receiver_name,
     data.link_receipt_data?.credited_party_name,
     data.step1_link_data?.to_name,
     data.step1_link_data?.recipient_name,
@@ -592,6 +622,7 @@ export function validateAndParsePayProofData(
 
   const senderName = getFirstNonEmpty(
     data.pdf_link_data?.from_name,
+    data.pdf_link_data?.sender_name,
     data.from_name,
     data.payer_name,
     data.pdf_link_data?.payer_name,
@@ -600,6 +631,7 @@ export function validateAndParsePayProofData(
 
   const senderPhone = getFirstNonEmpty(
     data.pdf_link_data?.from_account,
+    data.pdf_link_data?.sender_account,
     data.from_account,
     data.payer_phone,
     data.pdf_link_data?.payer_telebirr_no,
@@ -632,7 +664,7 @@ export function validateAndParsePayProofData(
     }
   }
 
-  const providerLabel = detectedProvider === 'AWASH' ? 'Awash Bank' : 'Telebirr';
+  const providerLabel = formatProviderLabel(detectedProvider);
 
   const envAge = process.env.RECEIPT_MAX_AGE_HOURS;
   const maxAgeHours = options?.maxAgeHours ?? (envAge !== undefined ? Number(envAge) : 0);
@@ -705,9 +737,14 @@ export function validateAndParsePayProofData(
       (acc) => !acc.bankName || acc.bankName.toUpperCase() === detectedProvider
     );
 
-    if (detectedProvider === 'AWASH') {
+    if (detectedProvider === 'AWASH' || detectedProvider === 'DASHEN' || detectedProvider === 'CBE_BIRR') {
       if (providerAccounts.length > 0 && receiverAccount) {
-        matched = providerAccounts.some((acc) => awashAccountMatches(receiverAccount, acc.accountNumber));
+        matched = providerAccounts.some(
+          (acc) =>
+            awashAccountMatches(receiverAccount, acc.accountNumber) ||
+            ((detectedProvider === 'DASHEN' || detectedProvider === 'CBE_BIRR') &&
+              phonesMatch(receiverAccount, acc.accountNumber))
+        );
       }
       if (providerAccounts.length > 0 && !matched && !receiverAccount && receiverName) {
         matched = providerAccounts.some((acc) => acc.accountHolderName && awashNamesMatch(receiverName, acc.accountHolderName));
@@ -876,7 +913,14 @@ export async function verifyReceiptWithPayProof(
     const httpStatus = err?.response?.status;
     const is402 = httpStatus === 402;
     const isTimeout = err.message?.toLowerCase().includes('timeout');
-    const providerLabel = fallbackProvider === 'AWASH' ? 'Awash Bank' : 'Telebirr';
+    const providerLabel =
+      fallbackProvider === 'AWASH'
+        ? 'Awash Bank'
+        : fallbackProvider === 'DASHEN'
+        ? 'Dashen Bank'
+        : fallbackProvider === 'CBE_BIRR'
+        ? 'CBE Birr'
+        : 'Telebirr';
 
     if (is402) {
       logger.error(`[PayProof] HTTP 402 Payment Required — ${providerLabel} verification subscription/credits exhausted (${err.message})`);
@@ -926,6 +970,32 @@ export async function verifyAwashReceiptWithPayProof(
     ...options,
     allowedProviders: ['AWASH'],
     expectedProvider: 'AWASH',
+  });
+}
+
+export async function verifyDashenReceiptWithPayProof(
+  imageBuffer: Buffer,
+  filename = 'receipt.jpg',
+  mimetype = 'image/jpeg',
+  options?: VerifyPayProofOptions
+): Promise<PayProofVerificationResult> {
+  return verifyReceiptWithPayProof(imageBuffer, filename, mimetype, {
+    ...options,
+    allowedProviders: ['DASHEN'],
+    expectedProvider: 'DASHEN',
+  });
+}
+
+export async function verifyCbeBirrReceiptWithPayProof(
+  imageBuffer: Buffer,
+  filename = 'receipt.jpg',
+  mimetype = 'image/jpeg',
+  options?: VerifyPayProofOptions
+): Promise<PayProofVerificationResult> {
+  return verifyReceiptWithPayProof(imageBuffer, filename, mimetype, {
+    ...options,
+    allowedProviders: ['CBE_BIRR'],
+    expectedProvider: 'CBE_BIRR',
   });
 }
 

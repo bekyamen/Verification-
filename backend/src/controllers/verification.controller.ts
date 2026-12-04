@@ -419,28 +419,34 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
       expectedAmount = parseFloat(String(req.query.expectedAmount));
     }
 
-    // Explicit provider check if provided: TELEBIRR and AWASH only (CBE and BOA do not integrate with PayProof)
+    // Explicit provider check if provided: TELEBIRR, AWASH, DASHEN, and CBE_BIRR (CBE and BOA do not integrate with PayProof)
     const requestedProvider = req.body.provider || req.query.provider;
     const requestedUpper = requestedProvider ? String(requestedProvider).trim().toUpperCase() : '';
-    const isTelebirrReq = requestedUpper.includes('TELEBIRR');
+    const isCbeBirrReq = /\bCBE[_\s-]*BIRR\b/i.test(requestedUpper) || requestedUpper.includes('CBEBIRR');
+    const isTelebirrReq = !isCbeBirrReq && requestedUpper.includes('TELEBIRR');
     const isAwashReq = requestedUpper.includes('AWASH');
-    if (requestedUpper && !isTelebirrReq && !isAwashReq) {
+    const isDashenReq = requestedUpper.includes('DASHEN');
+    if (requestedUpper && !isCbeBirrReq && !isTelebirrReq && !isAwashReq && !isDashenReq) {
       res.status(422).json({
         success: false,
         verified: false,
         status: 'INVALID_RECEIPT',
         code: 'UNSUPPORTED_BANK',
         provider: requestedUpper,
-        message: `PayProof only supports Telebirr and Awash Bank. Commercial Bank of Ethiopia (CBE) and Bank of Abyssinia (BOA) do not integrate with PayProof.`,
+        message: `PayProof only supports Telebirr, Awash Bank, Dashen Bank, and CBE Birr. Commercial Bank of Ethiopia (CBE) and Bank of Abyssinia (BOA) do not integrate with PayProof.`,
       });
       return;
     }
 
-    const allowedProviders: PayProofProvider[] = isAwashReq
+    const allowedProviders: PayProofProvider[] = isCbeBirrReq
+      ? ['CBE_BIRR']
+      : isDashenReq
+      ? ['DASHEN']
+      : isAwashReq
       ? ['AWASH']
       : isTelebirrReq
       ? ['TELEBIRR']
-      : ['TELEBIRR', 'AWASH'];
+      : ['TELEBIRR', 'AWASH', 'DASHEN', 'CBE_BIRR'];
 
     if (wantsStream) {
       res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
@@ -455,6 +461,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
     // Optional context resolution
     let context = await resolveBranchAndCashier(req).catch(() => null);
     let registeredAccounts: Array<{ accountNumber: string; accountHolderName: string; bankName?: string }> = [];
+    const allowedSet = new Set<string>(allowedProviders);
 
     if (context?.branchId) {
       try {
@@ -464,26 +471,27 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
             organization: {
               include: {
                 bankSettlementAccounts: {
-                  where: { isActive: true, bankName: { in: allowedProviders } },
+                  where: { isActive: true },
                 },
               },
             },
           },
         });
-        registeredAccounts = branch?.organization?.bankSettlementAccounts ?? [];
+        const orgAccounts = branch?.organization?.bankSettlementAccounts ?? [];
+        registeredAccounts = orgAccounts.filter((a: any) => allowedSet.has(String(a.bankName).toUpperCase()));
       } catch (e) {
         // Continue even if DB account fetch has transient error
       }
     } else {
       // Unauthenticated request (curl test or public verify endpoint):
-      // Look up default branch & registered Telebirr/Awash accounts from DB
+      // Look up default branch & registered Telebirr/Awash/Dashen accounts from DB
       try {
         const defaultBranch = await prisma.branch.findFirst({
           include: {
             organization: {
               include: {
                 bankSettlementAccounts: {
-                  where: { isActive: true, bankName: { in: allowedProviders } },
+                  where: { isActive: true },
                 },
               },
             },
@@ -497,12 +505,14 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
             branchId: defaultBranch.id,
             cashierId: defaultBranch.users[0]?.id || 'SYSTEM_API',
           };
-          registeredAccounts = defaultBranch.organization?.bankSettlementAccounts ?? [];
+          const orgAccounts = defaultBranch.organization?.bankSettlementAccounts ?? [];
+          registeredAccounts = orgAccounts.filter((a: any) => allowedSet.has(String(a.bankName).toUpperCase()));
         } else {
-          registeredAccounts = await prisma.bankSettlementAccount.findMany({
-            where: { isActive: true, bankName: { in: allowedProviders } },
+          const allActive = await prisma.bankSettlementAccount.findMany({
+            where: { isActive: true },
             select: { accountNumber: true, accountHolderName: true, bankName: true },
           });
+          registeredAccounts = allActive.filter((a: any) => allowedSet.has(String(a.bankName).toUpperCase()));
         }
       } catch (e) {
         // Continue if DB unavailable
@@ -629,7 +639,13 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
             (outcome.raw as any)?.to_name ||
             (outcome.raw as any)?.pdf_link_data?.to_name ||
             matchedAccount?.accountHolderName ||
-            (resolvedProvider === 'AWASH' ? 'Awash Account' : 'SADA');
+            (resolvedProvider === 'AWASH'
+              ? 'Awash Account'
+              : resolvedProvider === 'DASHEN'
+              ? 'Dashen Account'
+              : resolvedProvider === 'CBE_BIRR'
+              ? 'CBE Birr Account'
+              : 'SADA');
 
           const dupMessage = buildDuplicateMessage({
             ownerName,
@@ -738,7 +754,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
                 reportDate: today,
                 totalRevenue: outcome.settledAmount,
                 telebirrTotal: resolvedProvider === 'TELEBIRR' ? outcome.settledAmount : 0,
-                cbeTotal: 0,
+                cbeTotal: resolvedProvider === 'CBE_BIRR' ? outcome.settledAmount : 0,
                 cashTotal: 0,
                 totalTransactions: 1,
                 duplicatesBlocked: 0,
@@ -746,6 +762,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
               update: {
                 totalRevenue: { increment: outcome.settledAmount },
                 ...(resolvedProvider === 'TELEBIRR' ? { telebirrTotal: { increment: outcome.settledAmount } } : {}),
+                ...(resolvedProvider === 'CBE_BIRR' ? { cbeTotal: { increment: outcome.settledAmount } } : {}),
                 totalTransactions: { increment: 1 },
               },
             });
@@ -776,7 +793,13 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
         (outcome as any).to_name ||
         (outcome.raw as any)?.to_name ||
         (outcome.raw as any)?.pdf_link_data?.to_name ||
-        (resolvedProvider === 'AWASH' ? 'Awash Account' : 'SADA');
+        (resolvedProvider === 'AWASH'
+          ? 'Awash Account'
+          : resolvedProvider === 'DASHEN'
+          ? 'Dashen Account'
+          : resolvedProvider === 'CBE_BIRR'
+          ? 'CBE Birr Account'
+          : 'SADA');
       (notifyResult as any).receiverName = finalParty;
       (notifyResult as any).receiverParty = finalParty;
       (notifyResult as any).to_name = finalParty;
@@ -823,7 +846,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
     } else {
       await releaseVerificationCredit(reservationId, `PayProof non-chargeable (${outcome.status})`);
     }
-    const finalToName = (outcome as any).to_name || (outcome.raw as any)?.to_name || outcome.receiverName || (resolvedProvider === 'AWASH' ? undefined : 'SADA');
+    const finalToName = (outcome as any).to_name || (outcome.raw as any)?.to_name || outcome.receiverName || (resolvedProvider === 'TELEBIRR' ? 'SADA' : undefined);
     const finalReceiver = outcome.receiverName || finalToName;
 
     const responsePayload = {

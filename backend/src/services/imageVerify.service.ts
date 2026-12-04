@@ -60,8 +60,15 @@ export interface VerificationOutcome {
   result: any;
 }
 
+function defaultPayProofReceiverLabel(provider: PayProofProvider): string {
+  if (provider === 'AWASH') return 'Awash Account';
+  if (provider === 'DASHEN') return 'Dashen Account';
+  if (provider === 'CBE_BIRR') return 'CBE Birr Account';
+  return 'SADA';
+}
+
 /**
- * Handle verification of PayProof-backed receipts (Telebirr and Awash Bank) with full DB persistence.
+ * Handle verification of PayProof-backed receipts (Telebirr, Awash Bank, Dashen Bank) with full DB persistence.
  * Commercial Bank of Ethiopia (CBE) and Bank of Abyssinia (BOA) never use PayProof.
  */
 async function handlePayProofVerification(
@@ -77,13 +84,15 @@ async function handlePayProofVerification(
   if (!process.env.PAYPROOF_SECRET_KEY && !process.env.PAYPROOF_API_KEY) return null;
   try {
     let registeredAccounts: Array<{ accountNumber: string; accountHolderName: string; bankName?: string }> = [];
+    const allowedSet = new Set<string>(allowedProviders);
     let accountsLoaded = false;
     if (organizationId) {
       try {
-        registeredAccounts = await prisma.bankSettlementAccount.findMany({
-          where: { organizationId, isActive: true, bankName: { in: allowedProviders } },
+        const orgAccounts = await prisma.bankSettlementAccount.findMany({
+          where: { organizationId, isActive: true },
           select: { accountNumber: true, accountHolderName: true, bankName: true },
         });
+        registeredAccounts = orgAccounts.filter((a) => allowedSet.has(String(a.bankName).toUpperCase()));
         accountsLoaded = true;
       } catch {
         // Fallback to branch lookup below if bankSettlementAccount query fails
@@ -97,13 +106,14 @@ async function handlePayProofVerification(
             organization: {
               include: {
                 bankSettlementAccounts: {
-                  where: { isActive: true, bankName: { in: allowedProviders } },
+                  where: { isActive: true },
                 },
               },
             },
           },
         });
-        registeredAccounts = branch?.organization?.bankSettlementAccounts ?? [];
+        const branchAccounts = branch?.organization?.bankSettlementAccounts ?? [];
+        registeredAccounts = branchAccounts.filter((a: any) => allowedSet.has(String(a.bankName).toUpperCase()));
       } catch {
         // Continue if DB accounts query fails
       }
@@ -183,7 +193,7 @@ async function handlePayProofVerification(
               (ppOutcome.raw as any)?.to_name ||
               (ppOutcome.raw as any)?.pdf_link_data?.to_name ||
               matchedAccount?.accountHolderName ||
-              (resolvedProvider === 'AWASH' ? 'Awash Account' : 'SADA');
+              defaultPayProofReceiverLabel(resolvedProvider);
 
             const dupMessage = buildDuplicateMessage({
               ownerName,
@@ -267,7 +277,7 @@ async function handlePayProofVerification(
                   reportDate: today,
                   totalRevenue: ppOutcome.settledAmount,
                   telebirrTotal: resolvedProvider === 'TELEBIRR' ? ppOutcome.settledAmount : 0,
-                  cbeTotal: 0,
+                  cbeTotal: resolvedProvider === 'CBE_BIRR' ? ppOutcome.settledAmount : 0,
                   cashTotal: 0,
                   totalTransactions: 1,
                   duplicatesBlocked: 0,
@@ -275,6 +285,7 @@ async function handlePayProofVerification(
                 update: {
                   totalRevenue: { increment: ppOutcome.settledAmount },
                   ...(resolvedProvider === 'TELEBIRR' ? { telebirrTotal: { increment: ppOutcome.settledAmount } } : {}),
+                  ...(resolvedProvider === 'CBE_BIRR' ? { cbeTotal: { increment: ppOutcome.settledAmount } } : {}),
                   totalTransactions: { increment: 1 },
                 },
               });
@@ -305,7 +316,7 @@ async function handlePayProofVerification(
           ppOutcome.receiverName ||
           (ppOutcome.raw as any)?.to_name ||
           (ppOutcome.raw as any)?.pdf_link_data?.to_name ||
-          (resolvedProvider === 'AWASH' ? 'Awash Account' : 'SADA');
+          defaultPayProofReceiverLabel(resolvedProvider);
         (notifyResult as any).receiverName = receiverParty;
         (notifyResult as any).receiverParty = receiverParty;
         (notifyResult as any).to_name = receiverParty;
@@ -337,7 +348,7 @@ async function handlePayProofVerification(
           payerPhone: ppOutcome.senderPhone,
           receivingAccount: ppOutcome.receiverAccount,
           receiverName: ppOutcome.receiverName || (ppOutcome.raw as any)?.to_name || (ppOutcome.raw as any)?.pdf_link_data?.to_name,
-          to_name: (ppOutcome.raw as any)?.to_name || ppOutcome.to_name || ppOutcome.receiverName || (resolvedProvider === 'AWASH' ? undefined : 'SADA'),
+          to_name: (ppOutcome.raw as any)?.to_name || ppOutcome.to_name || ppOutcome.receiverName || (resolvedProvider === 'TELEBIRR' ? 'SADA' : undefined),
           transactionDate: ppOutcome.transactionDate ? ppOutcome.transactionDate.toISOString() : undefined,
           message: ppOutcome.message,
           verifiedAt: new Date().toISOString(),
@@ -454,7 +465,7 @@ export {
 export async function quickDetectProvider(
   buffer: Buffer,
   mimetype: string
-): Promise<'CBE' | 'TELEBIRR' | 'AWASH' | 'BOA' | 'UNKNOWN'> {
+): Promise<'CBE' | 'TELEBIRR' | 'AWASH' | 'DASHEN' | 'CBE_BIRR' | 'BOA' | 'UNKNOWN'> {
   // 1. Check QR code if decodable (< 550ms)
   try {
     const qr = await Promise.race([
@@ -464,6 +475,12 @@ export async function quickDetectProvider(
     if (qr) {
       if (/awashpay\.awashbank\.com|awashbank|awash\s*bank/i.test(qr)) {
         return 'AWASH';
+      }
+      if (/dashensuperapp\.com|dashenbank|dashen\s*bank|\bdashen\b/i.test(qr)) {
+        return 'DASHEN';
+      }
+      if (/cbepay1\.cbe\.com\.et\/aureceipt|cbe\s*birr|cbebirr/i.test(qr)) {
+        return 'CBE_BIRR';
       }
       if (/cs\.bankofabyssinia\.com|bankofabyssinia/i.test(qr) || tryDecryptBoaQrPayload(qr)) {
         return 'BOA';
@@ -520,6 +537,12 @@ export async function quickDetectProvider(
       const text = parsed.text || '';
       if (/awashpay\.awashbank\.com|AwashBank|Awash\s*Bank|AwashBirr/i.test(text)) {
         return 'AWASH';
+      }
+      if (/dashensuperapp\.com|Dashen\s*Bank|Dashen\s*SuperApp/i.test(text)) {
+        return 'DASHEN';
+      }
+      if (/cbepay1\.cbe\.com\.et|CBE\s*Birr|CBEBirr/i.test(text)) {
+        return 'CBE_BIRR';
       }
       if (/cs\.bankofabyssinia\.com|Bank\s*of\s*Abyssinia|Abyssinia|Within\s*BOA/i.test(text)) {
         return 'BOA';
@@ -793,6 +816,64 @@ async function runImageVerificationInner(
     });
   }
 
+  // ── Fast Path for DASHEN (PayProof API like Telebirr & Awash) ────────────────
+  if (effectiveProvider === 'DASHEN') {
+    if (hasPP) {
+      const pp = await handlePayProofVerification(
+        buffer,
+        mimetype,
+        branchId,
+        cashierId,
+        organizationId,
+        expectedAmount,
+        onProgress,
+        ['DASHEN']
+      );
+      if (pp && pp.status !== 502 && pp.result?.status !== 'FAILED_UPSTREAM') {
+        logger.info(`[perf] path=dashen-direct-pp status=${pp.result?.status} total=${Date.now() - t0}ms`);
+        return pp;
+      }
+    }
+    return {
+      status: 422,
+      result: {
+        status: 'INVALID_RECEIPT',
+        provider: 'DASHEN',
+        txnReference: null,
+        message: 'Could not verify Dashen Bank receipt right now. Please upload a clearer screenshot or receipt PDF.',
+      },
+    };
+  }
+
+  // ── Fast Path for CBE_BIRR (PayProof API like Telebirr, Awash & Dashen; never Commercial Bank CBE)
+  if (effectiveProvider === 'CBE_BIRR') {
+    if (hasPP) {
+      const pp = await handlePayProofVerification(
+        buffer,
+        mimetype,
+        branchId,
+        cashierId,
+        organizationId,
+        expectedAmount,
+        onProgress,
+        ['CBE_BIRR']
+      );
+      if (pp && pp.status !== 502 && pp.result?.status !== 'FAILED_UPSTREAM') {
+        logger.info(`[perf] path=cbebirr-direct-pp status=${pp.result?.status} total=${Date.now() - t0}ms`);
+        return pp;
+      }
+    }
+    return {
+      status: 422,
+      result: {
+        status: 'INVALID_RECEIPT',
+        provider: 'CBE_BIRR',
+        txnReference: null,
+        message: 'Could not verify CBE Birr receipt right now. Please upload a clearer screenshot or receipt PDF.',
+      },
+    };
+  }
+
   // ── Fast Path for BOA (100% Independent Local Logic, ZERO PayProof calls) ─────
   if (effectiveProvider === 'BOA') {
     const qrValue = await Promise.race([
@@ -1062,6 +1143,10 @@ async function runImageVerificationInner(
   if (detectedProvider === 'UNKNOWN') {
     if (/AWASH\s*BANK|AWASHBANK|AWASHBIRR|AWASHPAY\.AWASHBANK\.COM|EDRRF\s*CONTRIBUTION/i.test(ocrText)) {
       detectedProvider = 'AWASH';
+    } else if (/DASHEN\s*BANK|DASHEN\s*SUPERAPP|DASHENSUPERAPP|RECEIPT\.DASHENSUPERAPP\.COM/i.test(ocrText)) {
+      detectedProvider = 'DASHEN';
+    } else if (/CBE\s*BIRR|CBEBIRR|CBEPAY1\.CBE\.COM\.ET/i.test(ocrText)) {
+      detectedProvider = 'CBE_BIRR';
     } else if (/BANK\s*OF\s*ABYSSINIA|ABYSSINIA|WITHIN\s*BOA|CS\.BANKOFABYSSINIA\.COM|\bBOA\b/i.test(ocrText)) {
       detectedProvider = 'BOA';
     } else if (/CBE|COMMERCIAL BANK|\bFT[A-Z0-9]{8,14}\b/i.test(ocrText)) {
@@ -1099,6 +1184,64 @@ async function runImageVerificationInner(
       ocrAmount: ocrResult?.amount || null,
       onProgress,
     });
+  }
+
+  // Dashen Bank handling: route through PayProof (just like Telebirr & Awash)
+  if (detectedProvider === 'DASHEN') {
+    if (hasPP) {
+      const ppResult = await handlePayProofVerification(
+        buffer,
+        mimetype,
+        branchId,
+        cashierId,
+        organizationId,
+        expectedAmount,
+        onProgress,
+        ['DASHEN']
+      );
+      if (ppResult && ppResult.status !== 502 && ppResult.result?.status !== 'FAILED_UPSTREAM') {
+        logger.info(`[perf] path=dashen-post-ocr-pp status=${ppResult.result?.status} total=${Date.now() - t0}ms`);
+        return ppResult;
+      }
+    }
+    return {
+      status: 422,
+      result: {
+        status: 'INVALID_RECEIPT',
+        provider: 'DASHEN',
+        txnReference: ocrResult?.txnReference || null,
+        message: 'Dashen Bank image verification requires PayProof or a clearer receipt image.',
+      },
+    };
+  }
+
+  // CBE Birr handling: route through PayProof (just like Telebirr, Awash & Dashen)
+  if (detectedProvider === 'CBE_BIRR') {
+    if (hasPP) {
+      const ppResult = await handlePayProofVerification(
+        buffer,
+        mimetype,
+        branchId,
+        cashierId,
+        organizationId,
+        expectedAmount,
+        onProgress,
+        ['CBE_BIRR']
+      );
+      if (ppResult && ppResult.status !== 502 && ppResult.result?.status !== 'FAILED_UPSTREAM') {
+        logger.info(`[perf] path=cbebirr-post-ocr-pp status=${ppResult.result?.status} total=${Date.now() - t0}ms`);
+        return ppResult;
+      }
+    }
+    return {
+      status: 422,
+      result: {
+        status: 'INVALID_RECEIPT',
+        provider: 'CBE_BIRR',
+        txnReference: ocrResult?.txnReference || null,
+        message: 'CBE Birr image verification requires PayProof or a clearer receipt image.',
+      },
+    };
   }
 
   // Independent BOA handling (NEVER routed through PayProof)
@@ -1178,6 +1321,60 @@ async function runImageVerificationInner(
     });
   }
 
+  if (detectedProvider === 'DASHEN') {
+    if (hasPP) {
+      const ppResult = await handlePayProofVerification(
+        buffer,
+        mimetype,
+        branchId,
+        cashierId,
+        organizationId,
+        expectedAmount,
+        onProgress,
+        ['DASHEN']
+      );
+      if (ppResult && ppResult.status !== 502 && ppResult.result?.status !== 'FAILED_UPSTREAM') {
+        return ppResult;
+      }
+    }
+    return {
+      status: 422,
+      result: {
+        status: 'INVALID_RECEIPT',
+        provider: 'DASHEN',
+        txnReference: txnReference || null,
+        message: 'Dashen Bank verification service is currently unavailable for this receipt.',
+      },
+    };
+  }
+
+  if (detectedProvider === 'CBE_BIRR') {
+    if (hasPP) {
+      const ppResult = await handlePayProofVerification(
+        buffer,
+        mimetype,
+        branchId,
+        cashierId,
+        organizationId,
+        expectedAmount,
+        onProgress,
+        ['CBE_BIRR']
+      );
+      if (ppResult && ppResult.status !== 502 && ppResult.result?.status !== 'FAILED_UPSTREAM') {
+        return ppResult;
+      }
+    }
+    return {
+      status: 422,
+      result: {
+        status: 'INVALID_RECEIPT',
+        provider: 'CBE_BIRR',
+        txnReference: txnReference || null,
+        message: 'CBE Birr verification service is currently unavailable for this receipt.',
+      },
+    };
+  }
+
   if (detectedProvider === 'BOA') {
     return verifyBoaImageLocally({
       branchId,
@@ -1194,11 +1391,20 @@ async function runImageVerificationInner(
 
   // Unreadable receipt handling
   if (!txnReference || detectedProvider === 'UNKNOWN') {
-    const mentionsLocalOnlyBank = /(?:CBE|COMMERCIAL\s*BANK|BOA|ABYSSINIA|DASHEN|ZEMEN|M-?PESA|SIINQEE)/i.test(
-      ocrText
-    );
-    // If PayProof can resolve Telebirr/Awash receipts (never CBE or BOA), check PayProof result
-    if (hasPP && !mentionsLocalOnlyBank && (!effectiveProvider || effectiveProvider === 'TELEBIRR' || effectiveProvider === 'AWASH')) {
+    const isCbeBirrOcr = /CBE\s*BIRR|CBEBIRR|CBEPAY1\.CBE\.COM\.ET/i.test(ocrText);
+    const mentionsLocalOnlyBank =
+      !isCbeBirrOcr &&
+      /(?:CBE|COMMERCIAL\s*BANK|BOA|ABYSSINIA|ZEMEN|M-?PESA|SIINQEE)/i.test(ocrText);
+    // If PayProof can resolve Telebirr/Awash/Dashen/CBE Birr receipts (never Commercial Bank CBE or BOA), check PayProof result
+    if (
+      hasPP &&
+      !mentionsLocalOnlyBank &&
+      (!effectiveProvider ||
+        effectiveProvider === 'TELEBIRR' ||
+        effectiveProvider === 'AWASH' ||
+        effectiveProvider === 'DASHEN' ||
+        effectiveProvider === 'CBE_BIRR')
+    ) {
       const ppFallback = ppPromise
         ? await runPayProof()
         : await handlePayProofVerification(
@@ -1209,7 +1415,7 @@ async function runImageVerificationInner(
             organizationId,
             expectedAmount,
             onProgress,
-            ['TELEBIRR', 'AWASH']
+            ['TELEBIRR', 'AWASH', 'DASHEN', 'CBE_BIRR']
           );
       if (ppFallback) {
         return ppFallback;

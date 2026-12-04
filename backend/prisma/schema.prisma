@@ -171,6 +171,8 @@ enum BankName {
   CBE
   BOA
   AWASH
+  DASHEN
+  CBE_BIRR
 }
 
 enum Provider {

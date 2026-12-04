@@ -757,7 +757,95 @@ describe('Awash Bank Receipt Verification', () => {
       assert.equal(ppOutcome.result.provider, 'AWASH');
       assert.equal(ppOutcome.result.amount, 100000);
 
-      // 3. CBE and BOA MUST NEVER call PayProof
+      // 2b. Dashen image uploads ALSO route through PayProof (just like Telebirr & Awash)
+      db.state.branches.get('br-awash-1').organization.bankSettlementAccounts.push({
+        id: 'acc-dashen-1',
+        bankName: 'DASHEN',
+        accountNumber: '500123456712',
+        accountHolderName: 'Addis Electronics',
+        isActive: true,
+      });
+      (axios as any).get = async () => ({
+        status: 200,
+        headers: { 'x-request-id': 'req-dashen-poll' },
+        data: {
+          id: 260,
+          status: 'VERIFIED',
+          bank_name: 'DASHEN',
+          reference_number: '3102612040001234',
+          amount: '1500',
+          to_account: '5001******12',
+          to_name: 'ADDIS ELECTRONICS',
+          from_name: 'YORDANOS LULU',
+          transaction_date: '2026-12-04T15:00:00Z',
+          step1_link_verified: true,
+          pdf_link_data: {
+            settled_amount: '1500',
+            reference_number: '3102612040001234',
+            to_account: '5001******12',
+            to_name: 'ADDIS ELECTRONICS',
+          },
+        },
+      });
+      const dashenOutcome = await runImageVerification({
+        buffer: blankImg,
+        mimetype: 'image/jpeg',
+        branchId: 'br-awash-1',
+        cashierId: 'c1',
+        organizationId: 'org-awash-1',
+        provider: 'DASHEN',
+      });
+      assert.equal(ppCalls, 2);
+      assert.equal(dashenOutcome.status, 200);
+      assert.equal(dashenOutcome.result.status, 'VERIFIED');
+      assert.equal(dashenOutcome.result.provider, 'DASHEN');
+      assert.equal(dashenOutcome.result.amount, 1500);
+
+      // 2c. CBE Birr image uploads ALSO route through PayProof (never treated as Commercial Bank CBE)
+      db.state.branches.get('br-awash-1').organization.bankSettlementAccounts.push({
+        id: 'acc-cbebirr-1',
+        bankName: 'CBE_BIRR',
+        accountNumber: '0912345678',
+        accountHolderName: 'Addis Electronics',
+        isActive: true,
+      });
+      (axios as any).get = async () => ({
+        status: 200,
+        headers: { 'x-request-id': 'req-cbebirr-poll' },
+        data: {
+          id: 261,
+          status: 'VERIFIED',
+          bank_name: 'CBE Birr',
+          reference_number: 'CBB9988771',
+          amount: '300',
+          to_account: '2519****5678',
+          to_name: 'ADDIS ELECTRONICS',
+          from_name: 'MEKONNEN ABEBE',
+          transaction_date: '2026-12-04T16:00:00Z',
+          step1_link_verified: true,
+          pdf_link_data: {
+            settled_amount: '300',
+            reference_number: 'CBB9988771',
+            to_account: '2519****5678',
+            to_name: 'ADDIS ELECTRONICS',
+          },
+        },
+      });
+      const cbeBirrOutcome = await runImageVerification({
+        buffer: blankImg,
+        mimetype: 'image/jpeg',
+        branchId: 'br-awash-1',
+        cashierId: 'c1',
+        organizationId: 'org-awash-1',
+        provider: 'CBE_BIRR',
+      });
+      assert.equal(ppCalls, 3);
+      assert.equal(cbeBirrOutcome.status, 200);
+      assert.equal(cbeBirrOutcome.result.status, 'VERIFIED');
+      assert.equal(cbeBirrOutcome.result.provider, 'CBE_BIRR');
+      assert.equal(cbeBirrOutcome.result.amount, 300);
+
+      // 3. Commercial Bank CBE and BOA MUST NEVER call PayProof
       const callsBeforeLocal = ppCalls;
       await runImageVerification({
         buffer: blankImg,
