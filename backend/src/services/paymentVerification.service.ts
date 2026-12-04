@@ -406,7 +406,9 @@ export async function createPurchaseIntent(input: CreatePurchaseIntentInput) {
   }
 
   const normalizedKind = normalizeKind(input.kind);
-  const intentReuseWindowStart = new Date(now.getTime() - getPaymentMaxAgeHours() * 60 * 60 * 1000);
+  const maxAgeHours = getPaymentMaxAgeHours();
+  const intentReuseHours = maxAgeHours > 0 ? maxAgeHours : 24 * 30;
+  const intentReuseWindowStart = new Date(now.getTime() - intentReuseHours * 60 * 60 * 1000);
   const existingOpenIntent =
     typeof (prisma.purchaseIntent as any).findFirst === 'function'
       ? await (prisma.purchaseIntent as any).findFirst({
@@ -520,7 +522,7 @@ function evaluateProviderResult(params: {
     };
   }
 
-  // 3. Date check: valid timestamp, within PAYMENT_MAX_AGE_HOURS (24h), and after purchase started
+  // 3. Date check: valid timestamp, optional PAYMENT_MAX_AGE_HOURS (0 = unlimited), and after purchase started
   if (!verification.date || Number.isNaN(new Date(verification.date).getTime())) {
     return {
       ok: false,
@@ -531,7 +533,7 @@ function evaluateProviderResult(params: {
   }
   const txDate = new Date(verification.date);
   const maxAgeHours = getPaymentMaxAgeHours();
-  if (now.getTime() - txDate.getTime() > maxAgeHours * 60 * 60 * 1000) {
+  if (maxAgeHours > 0 && now.getTime() - txDate.getTime() > maxAgeHours * 60 * 60 * 1000) {
     return {
       ok: false,
       code: 'PAYMENT_TOO_OLD',

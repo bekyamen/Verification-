@@ -841,20 +841,16 @@ function renderVerifyRing(summary) {
 
 function getProviderSvg(provider) {
   if (provider === 'TELEBIRR') {
-    return `<svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-      <path d="M12 3v8M8 7h8M12 11c3.5 0 6 2.5 6 5.5S15.5 21 12 21s-6-2.5-6-5.5" stroke="#0ea5e9" stroke-width="2.5" stroke-linecap="round"/>
-    </svg>`;
+    return `<img src="images/telebirr-logo.png" alt="Telebirr" style="width:24px;height:24px;object-fit:contain;" />`;
   }
   if (provider === 'CBE') {
-    return `<svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-      <polygon points="12,3 14.7,9 21,9.5 16,13.8 17.5,20 12,16.8 6.5,20 8,13.8 3,9.5 9.3,9" fill="#f59e0b"/>
-    </svg>`;
+    return `<img src="images/cbe-logo.png" alt="CBE" style="width:24px;height:24px;object-fit:contain;" />`;
+  }
+  if (provider === 'AWASH') {
+    return `<img src="images/awash-logo.png" alt="Awash Bank" style="width:24px;height:24px;object-fit:contain;border-radius:50%;" />`;
   }
   if (provider === 'BOA') {
-    return `<svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-      <rect x="2" y="2" width="20" height="20" rx="6" fill="#1f1605" stroke="#eab308" stroke-width="1.6"/>
-      <circle cx="12" cy="12" r="4" fill="#facc15"/>
-    </svg>`;
+    return `<img src="images/boa-logo.png" alt="BOA" style="width:24px;height:24px;object-fit:contain;" />`;
   }
   return `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#60a5fa" stroke-width="2.2">
     <path d="M3 10h18M5 10v8M10 10v8M14 10v8M19 10v8M2 20h20M12 3l10 5H2l10-5z"/>
@@ -1604,10 +1600,10 @@ function renderAccounts() {
   }
 
   const bankMetaMap = {
-    CBE: { icon: '🏦', label: 'Commercial Bank of Ethiopia (CBE)' },
-    TELEBIRR: { icon: '📱', label: 'Telebirr' },
-    AWASH: { icon: '🏦', label: 'Awash Bank (Beta)' },
-    BOA: { icon: '🏦', label: 'Bank of Abyssinia (BOA)' },
+    CBE: { icon: '<img src="images/cbe-logo.png" alt="CBE" style="width:18px;height:18px;object-fit:contain;vertical-align:middle;" />', label: 'Commercial Bank of Ethiopia (CBE)' },
+    TELEBIRR: { icon: '<img src="images/telebirr-logo.png" alt="Telebirr" style="width:18px;height:18px;object-fit:contain;vertical-align:middle;" />', label: 'Telebirr' },
+    AWASH: { icon: '<img src="images/awash-logo.png" alt="Awash Bank" style="width:18px;height:18px;object-fit:contain;border-radius:50%;vertical-align:middle;" />', label: 'Awash Bank (Beta)' },
+    BOA: { icon: '<img src="images/boa-logo.png" alt="BOA" style="width:18px;height:18px;object-fit:contain;vertical-align:middle;" />', label: 'Bank of Abyssinia (BOA)' },
   };
 
   let html = '';

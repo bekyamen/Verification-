@@ -466,7 +466,7 @@ describe('Manual Payment Submission + Automatic Verification', () => {
     assert.equal(beforeStart.ok, false);
     assert.equal(beforeStart.code, 'PAYMENT_BEFORE_PURCHASE');
 
-    // Older than 24h rejected
+    // Older than 24h rejected when PAYMENT_MAX_AGE_HOURS=24
     const staleRes = await verifyAndApplyBillingPayment({
       organizationId: orgId,
       userId,
@@ -484,6 +484,27 @@ describe('Manual Payment Submission + Automatic Verification', () => {
     });
     assert.equal(staleRes.ok, false);
     assert.equal(staleRes.code, 'PAYMENT_TOO_OLD');
+
+    // Without PAYMENT_MAX_AGE_HOURS set (default 0 = unlimited), older transactions (e.g. 5 days old) are accepted
+    delete process.env.PAYMENT_MAX_AGE_HOURS;
+    const oldAllowedRes = await verifyAndApplyBillingPayment({
+      organizationId: orgId,
+      userId,
+      provider: 'CBE',
+      proofText: 'FT2600000003B',
+      kind: 'TOPUP_PACK',
+      targetCode: 'PACK_250',
+      now: t0,
+      verifierFn: async () => ({
+        status: 'VERIFIED',
+        amountExtracted: 250,
+        receiverAccount: '1000554433221',
+        date: new Date(t0.getTime() - 5 * 24 * 3600 * 1000),
+      }),
+    });
+    assert.equal(oldAllowedRes.ok, true);
+    assert.equal(oldAllowedRes.statusCode, 200);
+    process.env.PAYMENT_MAX_AGE_HOURS = '24';
 
     // Cancelled / non-completed status rejected
     const cancelledRes = await verifyAndApplyBillingPayment({

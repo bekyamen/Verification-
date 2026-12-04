@@ -230,8 +230,10 @@ export function addMonths(date: Date, months: number): Date {
 }
 
 export function getPaymentMaxAgeHours(): number {
-  const parsed = Number(process.env.PAYMENT_MAX_AGE_HOURS);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 24;
+  const raw = process.env.PAYMENT_MAX_AGE_HOURS;
+  if (raw === undefined || raw.trim() === '') return 0; // Default: no age limit
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
 export function getMaxFailedPaymentAttemptsPerHour(): number {
