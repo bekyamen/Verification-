@@ -69,13 +69,18 @@ async function api(method, path, body, isFormData = false) {
 
 // ── Toast ────────────────────────────────────────────────────────────────────
 let _toastTimeout;
-function toast(msg, durationMs = 3000) {
+function toast(msg, durationMs) {
   const el = document.getElementById('toast');
   if (!el) return;
-  el.textContent = msg;
+  const text = String(msg || '');
+  const resolvedMs =
+    typeof durationMs === 'number' && durationMs > 0
+      ? durationMs
+      : Math.min(12000, Math.max(4000, 2500 + text.length * 60));
+  el.textContent = text;
   el.classList.add('show');
   clearTimeout(_toastTimeout);
-  _toastTimeout = setTimeout(() => el.classList.remove('show'), durationMs);
+  _toastTimeout = setTimeout(() => el.classList.remove('show'), resolvedMs);
 }
 
 // ── Haptic feedback ──────────────────────────────────────────────────────────
