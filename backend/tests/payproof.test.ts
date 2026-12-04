@@ -1054,5 +1054,98 @@ describe('PayProof Telebirr Verification Service', () => {
         (axios as any).get = originalGet;
       }
     });
+
+    it('short-circuits polling completely when upload response already contains terminal official portal data', async () => {
+      process.env.PAYPROOF_SECRET_KEY = 'sk_live_test_dummy_key';
+      process.env.PAYPROOF_BASE_URL = 'https://verifyitet.duckdns.org';
+
+      const originalPost = axios.post;
+      const originalGet = axios.get;
+      let getCalled = false;
+
+      (axios as any).post = async () => ({
+        status: 201,
+        headers: { 'x-request-id': 'req-fast-upload' },
+        data: {
+          id: 901,
+          status: 'VERIFIED',
+          bank_name: 'TELEBIRR',
+          reference_number: 'FASTREF01',
+          pdf_link_data: {
+            settled_amount: 250,
+            to_name: 'Bereket Terefe',
+          },
+        },
+      });
+      (axios as any).get = async () => {
+        getCalled = true;
+        throw new Error('Should not poll when upload already returned terminal data');
+      };
+
+      try {
+        const result = await verifyTelebirrReceiptWithPayProof(Buffer.from('fake'), 'fast.jpg', 'image/jpeg', {
+          expectedAmount: 250,
+          skipResize: true,
+        });
+        assert.strictEqual(getCalled, false);
+        assert.strictEqual(result.status, 'VERIFIED');
+        assert.strictEqual(result.reference, 'FASTREF01');
+        assert.strictEqual(result.settledAmount, 250);
+      } finally {
+        (axios as any).post = originalPost;
+        (axios as any).get = originalGet;
+      }
+    });
+
+    it('TelebirrVerifier caps hung direct portal requests and fails over promptly to PayProof', async () => {
+      const prevTimeout = process.env.TELEBIRR_DIRECT_TIMEOUT_MS;
+      process.env.TELEBIRR_DIRECT_TIMEOUT_MS = '1500';
+      let failureRecorded = false;
+      let payproofCalled = false;
+
+      const verifier = new TelebirrVerifier({
+        isDirectAvailable: () => true,
+        isPayProofEnabled: () => true,
+        recordDirectFailure: () => {
+          failureRecorded = true;
+        },
+        recordDirectSuccess: () => {},
+        verifyDirect: async () => new Promise(() => {}), // hangs forever unless capped
+        verifyPayProof: async () => {
+          payproofCalled = true;
+          return {
+            success: true,
+            verified: true,
+            status: 'VERIFIED',
+            provider: 'TELEBIRR',
+            reference: 'HUNG001',
+            txnReference: 'HUNG001',
+            amount: 100,
+            settledAmount: 100,
+            currency: 'ETB',
+            receiverAccount: '2519****5625',
+            receiverName: 'Bereket Terefe',
+          };
+        },
+      });
+
+      const t0 = Date.now();
+      try {
+        const res = await verifier.verify({
+          provider: 'TELEBIRR',
+          txnReference: 'HUNG001',
+          branchId: 'branch-1',
+          cashierId: 'cashier-1',
+          registeredAccounts: [{ accountNumber: '0940395625', accountHolderName: 'Bereket Terefe' } as any],
+        });
+        assert.strictEqual(failureRecorded, true);
+        assert.strictEqual(payproofCalled, true);
+        assert.strictEqual(res.status, 'VERIFIED');
+        assert(Date.now() - t0 < 2500, 'Failover should finish promptly within ~1.5s cap');
+      } finally {
+        if (prevTimeout === undefined) delete process.env.TELEBIRR_DIRECT_TIMEOUT_MS;
+        else process.env.TELEBIRR_DIRECT_TIMEOUT_MS = prevTimeout;
+      }
+    });
   });
 });

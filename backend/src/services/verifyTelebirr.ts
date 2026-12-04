@@ -42,7 +42,12 @@ function buildAgent(): https.Agent {
     return new HttpsProxyAgent(PROXY_URL, { rejectUnauthorized: false });
   }
   // Direct connection — works when the server is on Ethio Telecom network.
-  return new https.Agent({ rejectUnauthorized: false, keepAlive: true });
+  return new https.Agent({
+    rejectUnauthorized: false,
+    keepAlive: true,
+    maxSockets: 25,
+    keepAliveMsecs: 60_000,
+  });
 }
 
 const agent = buildAgent();
@@ -56,6 +61,10 @@ if (PROXY_URL) {
 
 const MAX_RETRIES = 1;
 const BASE_DELAY_MS = 300;
+const DIRECT_TIMEOUT_MS = Math.min(
+  15_000,
+  Math.max(1_500, Number(process.env.TELEBIRR_DIRECT_TIMEOUT_MS ?? 4_500) || 4_500)
+);
 
 
 export interface TelebirrReceipt {
@@ -308,7 +317,7 @@ async function fetchReceiptHtml(url: string): Promise<string> {
       const { data } = await axios.get<string>(url, {
         httpsAgent: agent,
         headers: BROWSER_HEADERS,
-        timeout: 9_000,
+        timeout: DIRECT_TIMEOUT_MS,
         responseType: 'text',
         maxRedirects: 5,
       });
@@ -451,10 +460,10 @@ let telebirrDirectNetFailures = 0;
 let telebirrDirectPausedUntil = 0;
 
 export function recordDirectTelebirrFailure(): void {
-  if (++telebirrDirectNetFailures >= 3) {
-    telebirrDirectPausedUntil = Date.now() + 5 * 60_000;
+  if (++telebirrDirectNetFailures >= 2) {
+    telebirrDirectPausedUntil = Date.now() + 10 * 60_000;
     telebirrDirectNetFailures = 0;
-    logger.warn('[Telebirr] Direct portal unreachable 3x in a row — pausing direct fetch for 5 minutes');
+    logger.warn('[Telebirr] Direct portal unreachable 2x in a row — pausing direct fetch for 10 minutes');
   }
 }
 

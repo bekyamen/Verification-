@@ -141,7 +141,28 @@ export class TelebirrVerifier implements ProviderVerifier {
     }
 
     try {
-      const res = await this.verifyDirect(payload.txnReference);
+      const directCapMs = Math.min(
+        10_000,
+        Math.max(1_500, Number(process.env.TELEBIRR_DIRECT_TIMEOUT_MS ?? 4_000) || 4_000)
+      );
+      const res = this.isPayProofEnabled()
+        ? await (() => {
+            let timer: NodeJS.Timeout | undefined;
+            const timeoutPromise = new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(() => {
+                const err: any = new Error(
+                  `Telebirr direct portal timed out after ${directCapMs}ms (ETIMEDOUT).`
+                );
+                err.isNetworkBlocked = true;
+                err.statusCode = 504;
+                reject(err);
+              }, directCapMs);
+            });
+            return Promise.race([this.verifyDirect(payload.txnReference), timeoutPromise]).finally(() => {
+              if (timer) clearTimeout(timer);
+            });
+          })()
+        : await this.verifyDirect(payload.txnReference);
       if (!res) {
         if (this.isPayProofEnabled()) {
           logger.warn(`[TelebirrVerifier] Direct Telebirr returned empty data for '${payload.txnReference}'; failing over to PayProof`);

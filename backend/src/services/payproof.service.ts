@@ -123,12 +123,13 @@ export interface VerifyPayProofOptions {
   timeoutMs?: number;
   pollIntervalMs?: number;
   qrPayload?: string;
+  skipResize?: boolean;
   onProgress?: (stage: string) => void;
 }
 
 const DEFAULT_BASE_URL = 'https://verifyitet.duckdns.org';
 const DEFAULT_TIMEOUT_MS = Number(process.env.PAYPROOF_TIMEOUT_MS ?? 12000); // 12 seconds safety timeout
-const DEFAULT_POLL_INTERVAL_MS = 600; // 600ms polling for sub-2s turnaround
+const DEFAULT_POLL_INTERVAL_MS = Number(process.env.PAYPROOF_POLL_INTERVAL_MS ?? 250); // Adaptive sub-second polling
 
 function getBaseUrl(): string {
   const url = process.env.PAYPROOF_BASE_URL?.trim() || DEFAULT_BASE_URL;
@@ -197,12 +198,32 @@ export function phonesMatch(maskedOrFullA: string, fullOrMaskedB: string): boole
  * Header: Authorization: Bearer <PAYPROOF_SECRET_KEY>
  * Field: "images[]"
  */
+const TERMINAL_PAYPROOF_STATUSES = new Set(['VERIFIED', 'FAILED', 'REJECTED']);
+
+function isPayProofReady(verification: PayProofVerificationData | undefined | null): boolean {
+  if (!verification) return false;
+  const currentStatus = (verification.status || '').toUpperCase();
+  const hasOfficialPortalData = Boolean(
+    verification.step1_link_verified === true ||
+    (verification.pdf_link_data?.reference_number && verification.pdf_link_data?.settled_amount) ||
+    (verification.step1_link_data?.reference_number && verification.step1_link_data?.settled_amount) ||
+    verification.ai_extracted_data?.step1_link_verification?.status?.toLowerCase() === 'verified'
+  );
+  return TERMINAL_PAYPROOF_STATUSES.has(currentStatus) || hasOfficialPortalData;
+}
+
 export async function uploadReceiptToPayProof(
   imageBuffer: Buffer,
   filename = 'receipt.jpg',
   mimetype = 'image/jpeg',
-  qrPayload?: string
-): Promise<{ verificationId: number | string; initialStatus: string; requestId?: string }> {
+  qrPayload?: string,
+  skipResize = false
+): Promise<{
+  verificationId: number | string;
+  initialStatus: string;
+  requestId?: string;
+  initialVerification?: PayProofVerificationData;
+}> {
   const baseUrl = getBaseUrl();
   const secretKey = getSecretKey();
 
@@ -212,11 +233,11 @@ export async function uploadReceiptToPayProof(
 
   // Pre-process and resize with sharp before upload for optimal transfer speed
   let bufferToUpload = imageBuffer;
-  if (mimetype.startsWith('image/')) {
+  if (!skipResize && mimetype.startsWith('image/')) {
     try {
-      bufferToUpload = await sharp(imageBuffer)
-        .resize({ width: 1200, withoutEnlargement: true })
-        .jpeg({ quality: 80 })
+      bufferToUpload = await sharp(imageBuffer, { failOn: 'none' })
+        .resize({ width: 1080, withoutEnlargement: true, fastShrinkOnLoad: true })
+        .jpeg({ quality: 75 })
         .toBuffer();
     } catch (sharpErr: any) {
       logger.warn(`[PayProof] Image pre-resize skipped: ${sharpErr.message}`);
@@ -241,7 +262,7 @@ export async function uploadReceiptToPayProof(
       Authorization: `Bearer ${secretKey}`,
       Accept: 'application/json',
     },
-    timeout: 30000,
+    timeout: 15000,
     httpsAgent: payproofAgent,
   });
 
@@ -249,6 +270,7 @@ export async function uploadReceiptToPayProof(
   logger.info(`[PayProof] Upload response HTTP ${response.status} | X-Request-Id: ${requestId || 'none'}`);
 
   const data = response.data;
+  const initialVerification: PayProofVerificationData | undefined = data?.verification || (data?.status ? data : undefined);
   const verificationId = data?.id ?? data?.verification_id ?? data?.verification?.id;
   const initialStatus = data?.status ?? data?.verification?.status ?? 'PENDING';
 
@@ -256,14 +278,14 @@ export async function uploadReceiptToPayProof(
     throw new Error(`PayProof did not return a verification ID. Response: ${JSON.stringify(data)}`);
   }
 
-  return { verificationId, initialStatus, requestId };
+  return { verificationId, initialStatus, requestId, initialVerification };
 }
 
 /**
  * Poll PayProof verification status:
  * GET /api/v1/verifications/{id}/
- * Polls every intervalMs until terminal state ("VERIFIED", "FAILED", "REJECTED") or timeout.
- * Includes fast short-circuit as soon as official Ethio Telecom link data or duplicate flag is ready.
+ * Polls with adaptive fast cadence until terminal state ("VERIFIED", "FAILED", "REJECTED") or timeout.
+ * Includes fast short-circuit as soon as official Ethio Telecom link data or terminal status is ready.
  */
 export async function pollPayProofVerification(
   verificationId: number | string,
@@ -276,22 +298,24 @@ export async function pollPayProofVerification(
   const baseUrl = getBaseUrl();
   const secretKey = getSecretKey();
   const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const intervalMs = options?.intervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+  const explicitInterval = options?.intervalMs;
   const startTime = Date.now();
 
   const statusUrl = `${baseUrl}/api/v1/verifications/${verificationId}/`;
-  const terminalStatuses = new Set(['VERIFIED', 'FAILED', 'REJECTED']);
 
   let lastRequestId: string | undefined;
 
   while (Date.now() - startTime < timeoutMs) {
+    const elapsed = Date.now() - startTime;
+    const perReqTimeout = Math.min(8000, Math.max(2000, timeoutMs - elapsed + 1000));
+
     try {
       const response: AxiosResponse = await axios.get(statusUrl, {
         headers: {
           Authorization: `Bearer ${secretKey}`,
           Accept: 'application/json',
         },
-        timeout: 15000,
+        timeout: perReqTimeout,
         httpsAgent: payproofAgent,
       });
 
@@ -310,17 +334,7 @@ export async function pollPayProofVerification(
         } catch {}
       }
 
-      // ── FAST SHORT-CIRCUIT ───────────────────────────────────────────────
-      // Wait until Step 1 link verification / official portal data arrives (not
-      // merely is_duplicate during background link_fetching).
-      const hasOfficialPortalData = Boolean(
-        verification.step1_link_verified === true ||
-        (verification.pdf_link_data?.reference_number && verification.pdf_link_data?.settled_amount) ||
-        (verification.step1_link_data?.reference_number && verification.step1_link_data?.settled_amount) ||
-        verification.ai_extracted_data?.step1_link_verification?.status?.toLowerCase() === 'verified'
-      );
-
-      if (terminalStatuses.has(currentStatus) || hasOfficialPortalData) {
+      if (isPayProofReady(verification)) {
         return { data: verification, requestId: lastRequestId };
       }
     } catch (pollErr: any) {
@@ -331,7 +345,16 @@ export async function pollPayProofVerification(
       logger.warn(`[PayProof] Poll error for #${verificationId} (${pollErr.message}), will retry next tick...`);
     }
 
-    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    const totalElapsed = Date.now() - startTime;
+    const nextWait =
+      explicitInterval !== undefined
+        ? explicitInterval
+        : totalElapsed < 2000
+        ? DEFAULT_POLL_INTERVAL_MS
+        : totalElapsed < 6000
+        ? 400
+        : 700;
+    await new Promise((resolve) => setTimeout(resolve, nextWait));
   }
 
   throw new Error(`Verification timed out after ${Math.round(timeoutMs / 1000)} seconds. Upstream PayProof engine still processing.`);
@@ -877,22 +900,29 @@ export async function verifyReceiptWithPayProof(
     options?.onProgress?.('reading');
 
     // Step 1: Upload receipt image
-    const { verificationId, requestId: uploadReqId } = await uploadReceiptToPayProof(
+    const { verificationId, requestId: uploadReqId, initialVerification } = await uploadReceiptToPayProof(
       imageBuffer,
       filename,
       mimetype,
-      options?.qrPayload
+      options?.qrPayload,
+      options?.skipResize ?? false
     );
 
-    // Step 2: Poll status until complete
-    options?.onProgress?.('checking_bank');
-    const { data, requestId: pollReqId } = await pollPayProofVerification(verificationId, {
-      timeoutMs: options?.timeoutMs,
-      intervalMs: options?.pollIntervalMs,
-      onProgress: options?.onProgress,
-    });
-
-    const activeRequestId = pollReqId || uploadReqId;
+    // Step 2: Poll status until complete (or short-circuit if upload response already has terminal/portal data)
+    let data: PayProofVerificationData;
+    let activeRequestId = uploadReqId;
+    if (isPayProofReady(initialVerification)) {
+      data = initialVerification!;
+    } else {
+      options?.onProgress?.('checking_bank');
+      const polled = await pollPayProofVerification(verificationId, {
+        timeoutMs: options?.timeoutMs,
+        intervalMs: options?.pollIntervalMs,
+        onProgress: options?.onProgress,
+      });
+      data = polled.data;
+      activeRequestId = polled.requestId || uploadReqId;
+    }
 
     // Step 3: Validate and parse PayProof data
     const result = validateAndParsePayProofData(data, {
@@ -1036,15 +1066,15 @@ function extractCleanTelebirrReference(input: string): string {
 
 async function renderTelebirrReferenceImage(cleanRef: string, receiptUrl: string): Promise<Buffer> {
   const svg = [
-    '<svg xmlns="http://www.w3.org/2000/svg" width="840" height="320">',
+    '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="180">',
     '<rect width="100%" height="100%" fill="#ffffff"/>',
-    '<text x="40" y="70" font-family="DejaVu Sans, Arial, sans-serif" font-size="28" font-weight="bold" fill="#111111">ethio telecom - telebirr Receipt</text>',
-    `<text x="40" y="135" font-family="DejaVu Sans, Arial, sans-serif" font-size="24" fill="#111111">Transaction Reference: ${cleanRef}</text>`,
-    `<text x="40" y="195" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" fill="#333333">${receiptUrl}</text>`,
+    '<text x="28" y="48" font-family="DejaVu Sans, Arial, sans-serif" font-size="22" font-weight="bold" fill="#111111">ethio telecom - telebirr Receipt</text>',
+    `<text x="28" y="96" font-family="DejaVu Sans, Arial, sans-serif" font-size="20" fill="#111111">Transaction Reference: ${cleanRef}</text>`,
+    `<text x="28" y="138" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" fill="#333333">${receiptUrl}</text>`,
     '</svg>',
   ].join('');
 
-  return sharp(Buffer.from(svg)).jpeg({ quality: 92 }).toBuffer();
+  return sharp(Buffer.from(svg)).jpeg({ quality: 76 }).toBuffer();
 }
 
 /**
@@ -1084,6 +1114,7 @@ export async function verifyTelebirrReferenceViaPayProof(
     {
       ...options,
       qrPayload: receiptUrl,
+      skipResize: true,
     }
   );
 

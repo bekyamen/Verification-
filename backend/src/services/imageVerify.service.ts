@@ -79,17 +79,19 @@ async function handlePayProofVerification(
   organizationId?: string,
   expectedAmount?: number,
   onProgress?: (stage: 'reading' | 'checking_bank') => void,
-  allowedProviders: PayProofProvider[] = ['TELEBIRR']
+  allowedProviders: PayProofProvider[] = ['TELEBIRR'],
+  qrPayload?: string
 ): Promise<VerificationOutcome | null> {
   if (!process.env.PAYPROOF_SECRET_KEY && !process.env.PAYPROOF_API_KEY) return null;
   try {
     let registeredAccounts: Array<{ accountNumber: string; accountHolderName: string; bankName?: string }> = [];
     const allowedSet = new Set<string>(allowedProviders);
+    let resolvedOrgId = organizationId;
     let accountsLoaded = false;
-    if (organizationId) {
+    if (resolvedOrgId) {
       try {
         const orgAccounts = await prisma.bankSettlementAccount.findMany({
-          where: { organizationId, isActive: true },
+          where: { organizationId: resolvedOrgId, isActive: true },
           select: { accountNumber: true, accountHolderName: true, bankName: true },
         });
         registeredAccounts = orgAccounts.filter((a) => allowedSet.has(String(a.bankName).toUpperCase()));
@@ -112,6 +114,7 @@ async function handlePayProofVerification(
             },
           },
         });
+        resolvedOrgId = branch?.organizationId ?? resolvedOrgId;
         const branchAccounts = branch?.organization?.bankSettlementAccounts ?? [];
         registeredAccounts = branchAccounts.filter((a: any) => allowedSet.has(String(a.bankName).toUpperCase()));
       } catch {
@@ -124,6 +127,7 @@ async function handlePayProofVerification(
       registeredAccounts,
       allowedProviders,
       expectedProvider: allowedProviders.length === 1 ? allowedProviders[0] : undefined,
+      qrPayload,
       onProgress: onProgress ? (stage: string) => onProgress(stage as any) : undefined,
     });
     const resolvedProvider: PayProofProvider = ppOutcome.provider || allowedProviders[0] || 'TELEBIRR';
@@ -135,11 +139,14 @@ async function handlePayProofVerification(
           const now = new Date();
           const verifiedTime = now;
 
-          const branch = await prisma.branch.findUnique({
-            where: { id: branchId },
-            select: { organizationId: true },
-          });
-          const organizationId = branch?.organizationId;
+          if (!resolvedOrgId) {
+            const branch = await prisma.branch.findUnique({
+              where: { id: branchId },
+              select: { organizationId: true },
+            });
+            resolvedOrgId = branch?.organizationId;
+          }
+          const dupOrgId = resolvedOrgId;
 
           // Check if already verified across the organization
           const dup = await prisma.verificationRecord.findFirst({
@@ -147,7 +154,7 @@ async function handlePayProofVerification(
               provider: resolvedProvider,
               txnReference: ppOutcome.reference,
               status: 'VERIFIED',
-              ...(organizationId ? { branch: { organizationId } } : {}),
+              ...(dupOrgId ? { branch: { organizationId: dupOrgId } } : {}),
             },
             include: {
               branch: {
@@ -457,106 +464,105 @@ export {
   recordDirectTelebirrSuccess,
 };
 
-/**
- * Ultra-fast provider pre-detector (< 25ms).
- * Quickly analyzes QR headers, color histograms (CBE burgundy vs Telebirr green),
- * or PDF text before running any heavy OCR, automatically routing to the appropriate service.
- */
-export async function quickDetectProvider(
+type DetectedProvider = 'CBE' | 'TELEBIRR' | 'AWASH' | 'DASHEN' | 'CBE_BIRR' | 'BOA' | 'UNKNOWN';
+
+function classifyQrProvider(qr: string): DetectedProvider {
+  if (/awashpay\.awashbank\.com|awashbank|awash\s*bank/i.test(qr)) return 'AWASH';
+  if (/dashensuperapp\.com|dashenbank|dashen\s*bank|\bdashen\b/i.test(qr)) return 'DASHEN';
+  if (/cbepay1\.cbe\.com\.et\/aureceipt|cbe\s*birr|cbebirr/i.test(qr)) return 'CBE_BIRR';
+  if (/cs\.bankofabyssinia\.com|bankofabyssinia/i.test(qr) || tryDecryptBoaQrPayload(qr)) return 'BOA';
+  if (/cbe\.com\.et|apps\.cbe|mbreceipt|\bFT[A-Z0-9]{8,16}\b/i.test(qr)) return 'CBE';
+  if (/ethiotelecom\.et|transactioninfo|telebirr/i.test(qr)) return 'TELEBIRR';
+  return 'UNKNOWN';
+}
+
+async function detectBrandByColor(buffer: Buffer, mimetype: string): Promise<DetectedProvider> {
+  if (!mimetype.startsWith('image/')) return 'UNKNOWN';
+  try {
+    const { data, info } = await sharp(buffer)
+      .resize(64, 64, { fit: 'fill' })
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+
+    let greenCount = 0;
+    let purpleCount = 0;
+
+    for (let i = 0; i < data.length; i += info.channels) {
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+
+      // Telebirr brand green: g dominates r and b (e.g. #76B82A, #30D158, #82C341)
+      if (g > 100 && g > r * 1.25 && g > b * 1.25) greenCount++;
+      // CBE brand purple/burgundy: r and b dominate g (e.g. #701A75, #8B1D74)
+      if (r > 60 && b > 60 && g < r * 0.75 && g < b * 0.75) purpleCount++;
+    }
+
+    if (purpleCount > 80 && purpleCount > greenCount * 1.5) return 'CBE';
+    if (greenCount > 60 && greenCount > purpleCount * 1.5) return 'TELEBIRR';
+  } catch {}
+  return 'UNKNOWN';
+}
+
+export async function quickDetectProviderWithQr(
   buffer: Buffer,
   mimetype: string
-): Promise<'CBE' | 'TELEBIRR' | 'AWASH' | 'DASHEN' | 'CBE_BIRR' | 'BOA' | 'UNKNOWN'> {
-  // 1. Check QR code if decodable (< 550ms)
-  try {
-    const qr = await Promise.race([
-      decodeReceiptQr(buffer, mimetype),
-      new Promise<null>((r) => setTimeout(() => r(null), 550)),
-    ]);
-    if (qr) {
-      if (/awashpay\.awashbank\.com|awashbank|awash\s*bank/i.test(qr)) {
-        return 'AWASH';
-      }
-      if (/dashensuperapp\.com|dashenbank|dashen\s*bank|\bdashen\b/i.test(qr)) {
-        return 'DASHEN';
-      }
-      if (/cbepay1\.cbe\.com\.et\/aureceipt|cbe\s*birr|cbebirr/i.test(qr)) {
-        return 'CBE_BIRR';
-      }
-      if (/cs\.bankofabyssinia\.com|bankofabyssinia/i.test(qr) || tryDecryptBoaQrPayload(qr)) {
-        return 'BOA';
-      }
-      if (/cbe\.com\.et|apps\.cbe|mbreceipt|\bFT[A-Z0-9]{8,16}\b/i.test(qr)) {
-        return 'CBE';
-      }
-      if (/ethiotelecom\.et|transactioninfo|telebirr/i.test(qr)) {
-        return 'TELEBIRR';
-      }
-    }
-  } catch {}
-
-  // 2. Fast color analysis with Sharp (64x64 downsample, ~5ms)
-  try {
-    if (mimetype.startsWith('image/')) {
-      const { data, info } = await sharp(buffer)
-        .resize(64, 64, { fit: 'fill' })
-        .raw()
-        .toBuffer({ resolveWithObject: true });
-
-      let greenCount = 0;
-      let purpleCount = 0;
-
-      for (let i = 0; i < data.length; i += info.channels) {
-        const r = data[i];
-        const g = data[i + 1];
-        const b = data[i + 2];
-
-        // Telebirr brand green: g dominates r and b (e.g. #76B82A, #30D158, #82C341)
-        if (g > 100 && g > r * 1.25 && g > b * 1.25) {
-          greenCount++;
-        }
-        // CBE brand purple/burgundy: r and b dominate g (e.g. #701A75, #8B1D74)
-        if (r > 60 && b > 60 && g < r * 0.75 && g < b * 0.75) {
-          purpleCount++;
-        }
-      }
-
-      if (purpleCount > 80 && purpleCount > greenCount * 1.5) {
-        return 'CBE';
-      }
-      if (greenCount > 60 && greenCount > purpleCount * 1.5) {
-        return 'TELEBIRR';
-      }
-    }
-  } catch {}
-
-  // 3. Fast PDF text extract (< 10ms)
+): Promise<{ provider: DetectedProvider; qrPayload?: string }> {
   if (mimetype === 'application/pdf') {
     try {
       const pdfParse = require('pdf-parse');
       const parsed = await pdfParse(buffer, { max: 1 });
       const text = parsed.text || '';
-      if (/awashpay\.awashbank\.com|AwashBank|Awash\s*Bank|AwashBirr/i.test(text)) {
-        return 'AWASH';
-      }
-      if (/dashensuperapp\.com|Dashen\s*Bank|Dashen\s*SuperApp/i.test(text)) {
-        return 'DASHEN';
-      }
-      if (/cbepay1\.cbe\.com\.et|CBE\s*Birr|CBEBirr/i.test(text)) {
-        return 'CBE_BIRR';
-      }
-      if (/cs\.bankofabyssinia\.com|Bank\s*of\s*Abyssinia|Abyssinia|Within\s*BOA/i.test(text)) {
-        return 'BOA';
-      }
-      if (/Commercial Bank of Ethiopia|CBE|\bFT[A-Z0-9]{8,14}\b/i.test(text)) {
-        return 'CBE';
-      }
-      if (/Telebirr|Ethio Telecom|Transfer Money/i.test(text)) {
-        return 'TELEBIRR';
-      }
+      if (/awashpay\.awashbank\.com|AwashBank|Awash\s*Bank|AwashBirr/i.test(text)) return { provider: 'AWASH' };
+      if (/dashensuperapp\.com|Dashen\s*Bank|Dashen\s*SuperApp/i.test(text)) return { provider: 'DASHEN' };
+      if (/cbepay1\.cbe\.com\.et|CBE\s*Birr|CBEBirr/i.test(text)) return { provider: 'CBE_BIRR' };
+      if (/cs\.bankofabyssinia\.com|Bank\s*of\s*Abyssinia|Abyssinia|Within\s*BOA/i.test(text)) return { provider: 'BOA' };
+      if (/Commercial Bank of Ethiopia|CBE|\bFT[A-Z0-9]{8,14}\b/i.test(text)) return { provider: 'CBE' };
+      if (/Telebirr|Ethio Telecom|Transfer Money/i.test(text)) return { provider: 'TELEBIRR' };
     } catch {}
   }
 
-  return 'UNKNOWN';
+  // Run fast Sharp color analysis (~5ms) concurrently with QR decode
+  const qrPromise = decodeReceiptQr(buffer, mimetype).catch(() => null);
+  const colorProvider = await detectBrandByColor(buffer, mimetype);
+
+  // If color already identifies Telebirr or CBE, give QR a brief 180ms window to yield qrPayload
+  // instead of blocking 550ms on non-QR SMS screenshots
+  const qrBudgetMs = colorProvider !== 'UNKNOWN' ? 180 : 450;
+  let timer: NodeJS.Timeout | undefined;
+  const qr = await Promise.race([
+    qrPromise,
+    new Promise<null>((r) => {
+      timer = setTimeout(() => r(null), qrBudgetMs);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+
+  if (qr) {
+    const qrProvider = classifyQrProvider(qr);
+    if (qrProvider !== 'UNKNOWN') {
+      return { provider: qrProvider, qrPayload: qr };
+    }
+  }
+
+  if (colorProvider !== 'UNKNOWN') {
+    return { provider: colorProvider, qrPayload: qr ?? undefined };
+  }
+
+  return { provider: 'UNKNOWN', qrPayload: qr ?? undefined };
+}
+
+/**
+ * Ultra-fast provider pre-detector (< 25ms on color-matched images).
+ * Runs Sharp color histogram and QR detection concurrently to route automatically.
+ */
+export async function quickDetectProvider(
+  buffer: Buffer,
+  mimetype: string
+): Promise<DetectedProvider> {
+  const { provider } = await quickDetectProviderWithQr(buffer, mimetype);
+  return provider;
 }
 
 function shouldChargeImageOutcome(outcome: VerificationOutcome): boolean {
@@ -769,10 +775,12 @@ async function runImageVerificationInner(
 
   // ── Auto-Detect Provider If Not Explicitly Provided ─────────────────────────
   let effectiveProvider = explicitProvider;
+  let detectedQrPayload: string | undefined;
   if (!effectiveProvider) {
-    const detected = await quickDetectProvider(buffer, mimetype);
-    if (detected !== 'UNKNOWN') {
-      effectiveProvider = detected;
+    const detected = await quickDetectProviderWithQr(buffer, mimetype);
+    detectedQrPayload = detected.qrPayload;
+    if (detected.provider !== 'UNKNOWN') {
+      effectiveProvider = detected.provider;
       logger.info(`[image-verify] Quick-detected provider: ${effectiveProvider} in ${Date.now() - t0}ms`);
     }
   }
@@ -790,7 +798,8 @@ async function runImageVerificationInner(
         organizationId,
         expectedAmount,
         onProgress,
-        ['AWASH']
+        ['AWASH'],
+        detectedQrPayload
       );
       if (pp && pp.status !== 502 && pp.result?.status !== 'FAILED_UPSTREAM') {
         logger.info(`[perf] path=awash-direct-pp status=${pp.result?.status} total=${Date.now() - t0}ms`);
@@ -827,7 +836,8 @@ async function runImageVerificationInner(
         organizationId,
         expectedAmount,
         onProgress,
-        ['DASHEN']
+        ['DASHEN'],
+        detectedQrPayload
       );
       if (pp && pp.status !== 502 && pp.result?.status !== 'FAILED_UPSTREAM') {
         logger.info(`[perf] path=dashen-direct-pp status=${pp.result?.status} total=${Date.now() - t0}ms`);
@@ -856,7 +866,8 @@ async function runImageVerificationInner(
         organizationId,
         expectedAmount,
         onProgress,
-        ['CBE_BIRR']
+        ['CBE_BIRR'],
+        detectedQrPayload
       );
       if (pp && pp.status !== 502 && pp.result?.status !== 'FAILED_UPSTREAM') {
         logger.info(`[perf] path=cbebirr-direct-pp status=${pp.result?.status} total=${Date.now() - t0}ms`);
@@ -995,7 +1006,7 @@ async function runImageVerificationInner(
   // No local QR decode, no Tesseract OCR, no CPU competition — sub-2s response.
   if (effectiveProvider === 'TELEBIRR' && hasPP) {
     const pp = await handlePayProofVerification(
-      buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress
+      buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress, ['TELEBIRR'], detectedQrPayload
     );
     if (pp) {
       logger.info(`[perf] path=telebirr-direct-pp status=${pp.result?.status} total=${Date.now() - t0}ms`);
@@ -1007,7 +1018,7 @@ async function runImageVerificationInner(
   // 1. PayProof fallback, memoized (one upload max), started only for Telebirr
   let ppPromise: Promise<VerificationOutcome | null> | null = null;
   const runPayProof = () =>
-    (ppPromise ??= handlePayProofVerification(buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress)
+    (ppPromise ??= handlePayProofVerification(buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress, ['TELEBIRR'], detectedQrPayload)
       .catch(() => null));
   if (hasPP && effectiveProvider === 'TELEBIRR') {
     runPayProof();
