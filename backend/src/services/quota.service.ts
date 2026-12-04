@@ -67,31 +67,44 @@ async function lockSubscriptionRow(tx: any, organizationId: string): Promise<voi
 /**
  * Compute remaining allowance from a Subscription row + active CreditPacks.
  */
-export function computeBalanceSummary(sub: any, activePacks: any[]): QuotaBalanceSummary {
-  const planDef = getPlanDefinition(sub.planCode) ?? getPlansConfig().FREE;
-  const totalPlanCap = Math.max(0, (sub.monthlyAllowance ?? 0) + (sub.carriedOver ?? 0));
-  const planRemaining = Math.max(0, totalPlanCap - (sub.usedInPeriod ?? 0));
-  const topupRemaining = activePacks.reduce((sum, p) => sum + Math.max(0, p.remainingCredits ?? 0), 0);
+export function computeBalanceSummary(sub: any, activePacks: any[] = []): QuotaBalanceSummary {
+  const freeDef = getPlansConfig().FREE;
+  const safeSub = sub ?? {
+    organizationId: '',
+    planCode: 'FREE',
+    billingCycleMonths: 1,
+    status: 'ACTIVE',
+    monthlyAllowance: freeDef.monthlyLimit,
+    carriedOver: 0,
+    usedInPeriod: 0,
+    monthlyResetAt: new Date(),
+    periodEnd: new Date(),
+  };
+  const packs = Array.isArray(activePacks) ? activePacks : [];
+  const planDef = getPlanDefinition(safeSub.planCode) ?? freeDef;
+  const totalPlanCap = Math.max(0, (safeSub.monthlyAllowance ?? 0) + (safeSub.carriedOver ?? 0));
+  const planRemaining = Math.max(0, totalPlanCap - (safeSub.usedInPeriod ?? 0));
+  const topupRemaining = packs.reduce((sum, p) => sum + Math.max(0, p.remainingCredits ?? 0), 0);
 
   return {
-    organizationId: sub.organizationId,
+    organizationId: safeSub.organizationId ?? '',
     planCode: planDef.code,
     planName: planDef.name,
     planNameAm: planDef.nameAm,
-    billingCycleMonths: sub.billingCycleMonths ?? 1,
-    status: sub.status ?? 'ACTIVE',
-    monthlyAllowance: sub.monthlyAllowance ?? 0,
-    carriedOver: sub.carriedOver ?? 0,
-    usedInPeriod: sub.usedInPeriod ?? 0,
+    billingCycleMonths: safeSub.billingCycleMonths ?? 1,
+    status: safeSub.status ?? 'ACTIVE',
+    monthlyAllowance: safeSub.monthlyAllowance ?? 0,
+    carriedOver: safeSub.carriedOver ?? 0,
+    usedInPeriod: safeSub.usedInPeriod ?? 0,
     planRemaining,
     topupRemaining,
     totalRemaining: planRemaining + topupRemaining,
-    monthlyResetAt: new Date(sub.monthlyResetAt).toISOString(),
-    periodEnd: new Date(sub.periodEnd).toISOString(),
-    pendingPlanCode: sub.pendingPlanCode ?? null,
-    pendingBillingCycleMonths: sub.pendingBillingCycleMonths ?? null,
+    monthlyResetAt: new Date(safeSub.monthlyResetAt ?? Date.now()).toISOString(),
+    periodEnd: new Date(safeSub.periodEnd ?? safeSub.monthlyResetAt ?? Date.now()).toISOString(),
+    pendingPlanCode: safeSub.pendingPlanCode ?? null,
+    pendingBillingCycleMonths: safeSub.pendingBillingCycleMonths ?? null,
     rolloverEnabled: isSubscriptionRolloverEnabled(),
-    activePacks: activePacks.map((p) => ({
+    activePacks: packs.map((p) => ({
       id: p.id,
       packCode: p.packCode,
       remainingCredits: p.remainingCredits,

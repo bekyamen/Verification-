@@ -199,15 +199,7 @@ function makeSampleFixtures() {
       organization: {
         id: 'org2',
         name: 'Piassa Mart',
-        subscription: {
-          planCode: 'FREE',
-          monthlyAllowance: 15,
-          usedInPeriod: 0,
-          carriedOver: 0,
-          periodStart: new Date('2026-12-01T00:00:00+03:00'),
-          periodEnd: new Date('2027-01-01T00:00:00+03:00'),
-          monthlyResetAt: new Date('2027-01-01T00:00:00+03:00'),
-        },
+        subscription: null,
         creditPacks: [],
       },
       createdAt: new Date('2026-12-03T10:00:00+03:00'),

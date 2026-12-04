@@ -1,4 +1,5 @@
 import prisma from '../utils/prisma';
+import { getPlansConfig } from '../config/plans';
 import { computeBalanceSummary, QuotaBalanceSummary } from './quota.service';
 
 export type ActivityDateRange = 'today' | '7d' | '30d' | 'custom';
@@ -346,14 +347,29 @@ function resolveTelegramString(user: {
 function resolveOrgBalance(user: any, now: Date): QuotaBalanceSummary {
   const org = user.organization;
   const rawSub = org?.subscription ?? null;
+  const freePlan = getPlansConfig().FREE;
   const sub = rawSub
     ? {
         ...rawSub,
+        organizationId: rawSub.organizationId ?? user.organizationId,
         periodStart: rawSub.periodStart ?? now,
         periodEnd: rawSub.periodEnd ?? rawSub.monthlyResetAt ?? now,
         monthlyResetAt: rawSub.monthlyResetAt ?? now,
       }
-    : null;
+    : {
+        organizationId: user.organizationId,
+        planCode: 'FREE',
+        billingCycleMonths: 1,
+        status: 'ACTIVE',
+        monthlyAllowance: freePlan.monthlyLimit,
+        carriedOver: 0,
+        usedInPeriod: 0,
+        periodStart: now,
+        periodEnd: now,
+        monthlyResetAt: now,
+        pendingPlanCode: null,
+        pendingBillingCycleMonths: null,
+      };
   const packs = Array.isArray(org?.creditPacks) ? org.creditPacks : [];
   return computeBalanceSummary(sub, packs);
 }
