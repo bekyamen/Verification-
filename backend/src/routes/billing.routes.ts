@@ -21,6 +21,10 @@ import {
   postAdminRejectPayment,
   postAdminRefundPayment,
 } from '../controllers/adminBilling.controller';
+import {
+  getAdminUserActivity,
+  getAdminUserActivityDetail,
+} from '../controllers/adminActivity.controller';
 
 export const billingRouter = Router();
 
@@ -38,6 +42,8 @@ export const adminBillingRouter = Router();
 adminBillingRouter.use(requirePlatformAdmin, billingRateLimit);
 adminBillingRouter.get('/stats', getAdminBillingStats);
 adminBillingRouter.get('/users', getAdminBillingUsers);
+adminBillingRouter.get('/activity', getAdminUserActivity);
+adminBillingRouter.get('/activity/:userId', getAdminUserActivityDetail);
 adminBillingRouter.get('/payments', getAdminBillingPayments);
 adminBillingRouter.post('/payments/:id/approve', postAdminApprovePayment);
 adminBillingRouter.post('/payments/:id/reject', postAdminRejectPayment);
