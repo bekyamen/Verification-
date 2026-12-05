@@ -43,10 +43,20 @@ app.use('/api/admin/billing', adminBillingRouter);
 // In dev (tsx):             __dirname is src/    so miniapp is at src/miniapp
 
 const miniappDir = path.join(__dirname, 'miniapp');
-app.use('/miniapp', express.static(miniappDir));
+app.use(
+  '/miniapp',
+  express.static(miniappDir, {
+    setHeaders: (res, filePath) => {
+      if (filePath.endsWith('.html')) {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      }
+    },
+  })
+);
 
 // SPA fallback: serve index.html for any other /miniapp route
 app.use('/miniapp', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
   res.sendFile(path.join(miniappDir, 'index.html'));
 });
 
