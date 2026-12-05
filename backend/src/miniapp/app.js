@@ -851,8 +851,14 @@ function getProviderSvg(provider) {
   if (provider === 'CBE') {
     return `<img src="images/cbe-logo.png" alt="CBE" style="width:24px;height:24px;object-fit:contain;" />`;
   }
+  if (provider === 'CBE_BIRR') {
+    return `<img src="images/cbe-birr-logo.png" alt="CBE Birr" style="width:24px;height:24px;object-fit:contain;border-radius:5px;" />`;
+  }
   if (provider === 'AWASH') {
     return `<img src="images/awash-logo.png" alt="Awash Bank" style="width:24px;height:24px;object-fit:contain;border-radius:50%;" />`;
+  }
+  if (provider === 'DASHEN') {
+    return `<img src="images/dashen-logo.png" alt="Dashen Bank" style="width:24px;height:24px;object-fit:contain;border-radius:5px;" />`;
   }
   if (provider === 'BOA') {
     return `<img src="images/boa-logo.png" alt="BOA" style="width:24px;height:24px;object-fit:contain;" />`;
@@ -1614,10 +1620,10 @@ function renderAccounts() {
 
   const bankMetaMap = {
     CBE: { icon: '<img src="images/cbe-logo.png" alt="CBE" style="width:18px;height:18px;object-fit:contain;vertical-align:middle;" />', label: 'Commercial Bank of Ethiopia (CBE)' },
-    CBE_BIRR: { icon: '📱', label: 'CBE Birr' },
+    CBE_BIRR: { icon: '<img src="images/cbe-birr-logo.png" alt="CBE Birr" style="width:18px;height:18px;object-fit:contain;border-radius:4px;vertical-align:middle;" />', label: 'CBE Birr' },
     TELEBIRR: { icon: '<img src="images/telebirr-logo.png" alt="Telebirr" style="width:18px;height:18px;object-fit:contain;vertical-align:middle;" />', label: 'Telebirr' },
     AWASH: { icon: '<img src="images/awash-logo.png" alt="Awash Bank" style="width:18px;height:18px;object-fit:contain;border-radius:50%;vertical-align:middle;" />', label: 'Awash Bank (Beta)' },
-    DASHEN: { icon: '🏦', label: 'Dashen Bank' },
+    DASHEN: { icon: '<img src="images/dashen-logo.png" alt="Dashen Bank" style="width:18px;height:18px;object-fit:contain;border-radius:4px;vertical-align:middle;" />', label: 'Dashen Bank' },
     BOA: { icon: '<img src="images/boa-logo.png" alt="BOA" style="width:18px;height:18px;object-fit:contain;vertical-align:middle;" />', label: 'Bank of Abyssinia (BOA)' },
   };
 
