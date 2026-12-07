@@ -26,20 +26,21 @@ function getIdempotencyKey(req: AuthenticatedRequest): string | undefined {
   return undefined;
 }
 
-async function resolveBranchAndCashier(req: AuthenticatedRequest): Promise<{ cashierId: string; branchId: string } | null> {
+async function resolveBranchAndCashier(req: AuthenticatedRequest): Promise<{ cashierId: string; branchId: string | null } | null> {
   const cashierId = req.cashierId || req.user?.userId;
   if (!cashierId) return null;
 
-  let branchId = req.user?.branchId;
+  let branchId = req.user?.branchId ?? null;
   if (!branchId && req.user?.organizationId) {
     const branch = await prisma.branch.findFirst({
-      where: { organizationId: req.user.organizationId },
+      where: { organizationId: req.user.organizationId, archivedAt: null },
+      orderBy: { createdAt: 'asc' },
       select: { id: true },
     });
-    branchId = branch?.id;
+    branchId = branch?.id ?? null;
   }
 
-  if (!branchId) return null;
+  if (!branchId && !req.user?.organizationId) return null;
   return { cashierId, branchId };
 }
 
@@ -691,66 +692,89 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
       }
     }
 
-    // If verified and branch context exists, persist to database
+    // If verified and organization/branch context exists, persist to database
     let savedRecord: any = null;
     if (context && outcome.status === 'VERIFIED' && outcome.reference) {
       try {
         const now = new Date();
         const verifiedTime = now;
+        const activeBranchId = context.branchId;
+        const persistOrgId = organizationId || req.user?.organizationId || null;
 
         savedRecord = await prisma.$transaction(async (tx) => {
-          const prior = await tx.verificationRecord.findUnique({
-            where: {
-              branchId_provider_txnReference: {
-                branchId: context.branchId,
-                provider: resolvedProvider,
-                txnReference: outcome.reference,
-              },
-            },
-          });
+          const prior = activeBranchId
+            ? await tx.verificationRecord.findUnique({
+                where: {
+                  branchId_provider_txnReference: {
+                    branchId: activeBranchId,
+                    provider: resolvedProvider,
+                    txnReference: outcome.reference,
+                  },
+                },
+              })
+            : await tx.verificationRecord.findFirst({
+                where: {
+                  organizationId: persistOrgId,
+                  branchId: null,
+                  provider: resolvedProvider,
+                  txnReference: outcome.reference,
+                },
+              });
 
           const isAlreadyVerified = prior?.status === 'VERIFIED';
 
-          const record = await tx.verificationRecord.upsert({
-            where: {
-              branchId_provider_txnReference: {
-                branchId: context.branchId,
-                provider: resolvedProvider,
-                txnReference: outcome.reference,
-              },
-            },
-            update: {
-              amount: new Prisma.Decimal(outcome.settledAmount),
-              expectedAmount: expectedAmount ? new Prisma.Decimal(expectedAmount) : null,
-              receivingAccount: outcome.receiverAccount || null,
-              payerPhone: outcome.senderPhone || null,
-              payerName: outcome.senderName || null,
-              receiptImageUrl: 'PAYPROOF_VERIFIED_RECEIPT',
-              status: 'VERIFIED',
-              verifiedAt: verifiedTime,
-            },
-            create: {
-              branchId: context.branchId,
-              cashierId: context.cashierId,
-              provider: resolvedProvider,
-              txnReference: outcome.reference,
-              amount: new Prisma.Decimal(outcome.settledAmount),
-              expectedAmount: expectedAmount ? new Prisma.Decimal(expectedAmount) : null,
-              receivingAccount: outcome.receiverAccount || null,
-              payerPhone: outcome.senderPhone || null,
-              payerName: outcome.senderName || null,
-              receiptImageUrl: 'PAYPROOF_VERIFIED_RECEIPT',
-              status: 'VERIFIED',
-              verifiedAt: verifiedTime,
-            },
-          });
+          const ppFields = {
+            amount: new Prisma.Decimal(outcome.settledAmount),
+            expectedAmount: expectedAmount ? new Prisma.Decimal(expectedAmount) : null,
+            receivingAccount: outcome.receiverAccount || null,
+            payerPhone: outcome.senderPhone || null,
+            payerName: outcome.senderName || null,
+            receiptImageUrl: 'PAYPROOF_VERIFIED_RECEIPT',
+            status: 'VERIFIED' as const,
+            verifiedAt: verifiedTime,
+          };
 
-          if (!isAlreadyVerified) {
+          const record = activeBranchId
+            ? await tx.verificationRecord.upsert({
+                where: {
+                  branchId_provider_txnReference: {
+                    branchId: activeBranchId,
+                    provider: resolvedProvider,
+                    txnReference: outcome.reference,
+                  },
+                },
+                update: ppFields,
+                create: {
+                  branchId: activeBranchId,
+                  organizationId: persistOrgId,
+                  cashierId: context.cashierId,
+                  provider: resolvedProvider,
+                  txnReference: outcome.reference,
+                  ...ppFields,
+                },
+              })
+            : prior
+            ? await tx.verificationRecord.update({
+                where: { id: prior.id },
+                data: ppFields,
+              })
+            : await tx.verificationRecord.create({
+                data: {
+                  branchId: null,
+                  organizationId: persistOrgId,
+                  cashierId: context.cashierId,
+                  provider: resolvedProvider,
+                  txnReference: outcome.reference,
+                  ...ppFields,
+                },
+              });
+
+          if (activeBranchId && !isAlreadyVerified) {
             const today = new Date(new Date().setHours(0, 0, 0, 0));
             await tx.dailyReport.upsert({
-              where: { branchId_reportDate: { branchId: context.branchId, reportDate: today } },
+              where: { branchId_reportDate: { branchId: activeBranchId, reportDate: today } },
               create: {
-                branchId: context.branchId,
+                branchId: activeBranchId,
                 reportDate: today,
                 totalRevenue: outcome.settledAmount,
                 telebirrTotal: resolvedProvider === 'TELEBIRR' ? outcome.settledAmount : 0,

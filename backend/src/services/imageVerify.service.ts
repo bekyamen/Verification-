@@ -44,7 +44,7 @@ import { buildQuotaExceededApiMessage } from '../telegram/billingMessages';
 export interface ImageVerificationOptions {
   buffer: Buffer;
   mimetype: string;
-  branchId: string;
+  branchId?: string | null;
   cashierId: string;
   organizationId?: string;
   telegramUserId?: bigint | null;
@@ -74,7 +74,7 @@ function defaultPayProofReceiverLabel(provider: PayProofProvider): string {
 async function handlePayProofVerification(
   buffer: Buffer,
   mimetype: string,
-  branchId: string,
+  branchId: string | null | undefined,
   cashierId: string,
   organizationId?: string,
   expectedAmount?: number,
@@ -134,12 +134,12 @@ async function handlePayProofVerification(
 
     if (ppOutcome.status === 'VERIFIED') {
       let savedRecord: any = null;
-      if (branchId && ppOutcome.reference) {
+      if ((branchId || resolvedOrgId) && ppOutcome.reference) {
         try {
           const now = new Date();
           const verifiedTime = now;
 
-          if (!resolvedOrgId) {
+          if (!resolvedOrgId && branchId) {
             const branch = await prisma.branch.findUnique({
               where: { id: branchId },
               select: { organizationId: true },
@@ -154,7 +154,9 @@ async function handlePayProofVerification(
               provider: resolvedProvider,
               txnReference: ppOutcome.reference,
               status: 'VERIFIED',
-              ...(dupOrgId ? { branch: { organizationId: dupOrgId } } : {}),
+              ...(dupOrgId
+                ? { OR: [{ organizationId: dupOrgId }, { branch: { organizationId: dupOrgId } }] }
+                : {}),
             },
             include: {
               branch: {
@@ -169,27 +171,29 @@ async function handlePayProofVerification(
             },
           });
 
-          if (dup) {
-            logger.warn(`[image-verify] Duplicate ${resolvedProvider} receipt detected for ${ppOutcome.reference} in organization ${organizationId}`);
-            try {
-              const today = new Date(new Date().setHours(0, 0, 0, 0));
-              await prisma.dailyReport.upsert({
-                where: { branchId_reportDate: { branchId, reportDate: today } },
-                create: {
-                  branchId,
-                  reportDate: today,
-                  totalRevenue: 0,
-                  telebirrTotal: 0,
-                  cbeTotal: 0,
-                  cashTotal: 0,
-                  totalTransactions: 0,
-                  duplicatesBlocked: 1,
-                },
-                update: {
-                  duplicatesBlocked: { increment: 1 },
-                },
-              });
-            } catch (_) {}
+            if (dup) {
+            logger.warn(`[image-verify] Duplicate ${resolvedProvider} receipt detected for ${ppOutcome.reference} in organization ${dupOrgId}`);
+            if (branchId) {
+              try {
+                const today = new Date(new Date().setHours(0, 0, 0, 0));
+                await prisma.dailyReport.upsert({
+                  where: { branchId_reportDate: { branchId, reportDate: today } },
+                  create: {
+                    branchId,
+                    reportDate: today,
+                    totalRevenue: 0,
+                    telebirrTotal: 0,
+                    cbeTotal: 0,
+                    cashTotal: 0,
+                    totalTransactions: 0,
+                    duplicatesBlocked: 1,
+                  },
+                  update: {
+                    duplicatesBlocked: { increment: 1 },
+                  },
+                });
+              } catch (_) {}
+            }
 
             const matchedAccount = dup.branch?.organization?.bankSettlementAccounts?.find(
               (a: any) => a.accountNumber === dup.receivingAccount || a.bankName === resolvedProvider
@@ -229,53 +233,74 @@ async function handlePayProofVerification(
           }
 
           savedRecord = await prisma.$transaction(async (tx) => {
-            const prior = await tx.verificationRecord.findUnique({
-              where: {
-                branchId_provider_txnReference: {
-                  branchId,
-                  provider: resolvedProvider,
-                  txnReference: ppOutcome.reference,
-                },
-              },
-            });
+            const prior = branchId
+              ? await tx.verificationRecord.findUnique({
+                  where: {
+                    branchId_provider_txnReference: {
+                      branchId,
+                      provider: resolvedProvider,
+                      txnReference: ppOutcome.reference,
+                    },
+                  },
+                })
+              : await tx.verificationRecord.findFirst({
+                  where: {
+                    organizationId: dupOrgId || null,
+                    branchId: null,
+                    provider: resolvedProvider,
+                    txnReference: ppOutcome.reference,
+                  },
+                });
 
             const isAlreadyVerified = prior?.status === 'VERIFIED';
 
-            const record = await tx.verificationRecord.upsert({
-              where: {
-                branchId_provider_txnReference: {
-                  branchId,
-                  provider: resolvedProvider,
-                  txnReference: ppOutcome.reference,
-                },
-              },
-              update: {
-                amount: new Prisma.Decimal(ppOutcome.settledAmount),
-                expectedAmount: expectedAmount ? new Prisma.Decimal(expectedAmount) : null,
-                receivingAccount: ppOutcome.receiverAccount || null,
-                payerPhone: ppOutcome.senderPhone || null,
-                payerName: ppOutcome.senderName || null,
-                receiptImageUrl: 'PAYPROOF_VERIFIED_RECEIPT',
-                status: 'VERIFIED',
-                verifiedAt: verifiedTime,
-              },
-              create: {
-                branchId,
-                cashierId,
-                provider: resolvedProvider,
-                txnReference: ppOutcome.reference,
-                amount: new Prisma.Decimal(ppOutcome.settledAmount),
-                expectedAmount: expectedAmount ? new Prisma.Decimal(expectedAmount) : null,
-                receivingAccount: ppOutcome.receiverAccount || null,
-                payerPhone: ppOutcome.senderPhone || null,
-                payerName: ppOutcome.senderName || null,
-                receiptImageUrl: 'PAYPROOF_VERIFIED_RECEIPT',
-                status: 'VERIFIED',
-                verifiedAt: verifiedTime,
-              },
-            });
+            const ppFields = {
+              amount: new Prisma.Decimal(ppOutcome.settledAmount),
+              expectedAmount: expectedAmount ? new Prisma.Decimal(expectedAmount) : null,
+              receivingAccount: ppOutcome.receiverAccount || null,
+              payerPhone: ppOutcome.senderPhone || null,
+              payerName: ppOutcome.senderName || null,
+              receiptImageUrl: 'PAYPROOF_VERIFIED_RECEIPT',
+              status: 'VERIFIED' as const,
+              verifiedAt: verifiedTime,
+            };
 
-            if (!isAlreadyVerified) {
+            const record = branchId
+              ? await tx.verificationRecord.upsert({
+                  where: {
+                    branchId_provider_txnReference: {
+                      branchId,
+                      provider: resolvedProvider,
+                      txnReference: ppOutcome.reference,
+                    },
+                  },
+                  update: ppFields,
+                  create: {
+                    branchId,
+                    organizationId: dupOrgId || null,
+                    cashierId,
+                    provider: resolvedProvider,
+                    txnReference: ppOutcome.reference,
+                    ...ppFields,
+                  },
+                })
+              : prior
+              ? await tx.verificationRecord.update({
+                  where: { id: prior.id },
+                  data: ppFields,
+                })
+              : await tx.verificationRecord.create({
+                  data: {
+                    branchId: null,
+                    organizationId: dupOrgId || null,
+                    cashierId,
+                    provider: resolvedProvider,
+                    txnReference: ppOutcome.reference,
+                    ...ppFields,
+                  },
+                });
+
+            if (branchId && !isAlreadyVerified) {
               const today = new Date(new Date().setHours(0, 0, 0, 0));
               await tx.dailyReport.upsert({
                 where: { branchId_reportDate: { branchId, reportDate: today } },
@@ -609,8 +634,8 @@ export async function runImageVerification(
 ): Promise<VerificationOutcome> {
   let reservationId: string | undefined;
 
-  if (!opts.skipQuota && opts.branchId) {
-    const orgId = opts.organizationId || (await getOrganizationIdForBranch(opts.branchId));
+  if (!opts.skipQuota && (opts.organizationId || opts.branchId)) {
+    const orgId = opts.organizationId || (opts.branchId ? await getOrganizationIdForBranch(opts.branchId) : null);
     if (orgId) {
       const reservation = await reserveVerificationCredit({
         organizationId: orgId,
@@ -657,8 +682,9 @@ export async function runImageVerification(
 }
 
 async function verifyAwashImageLocally(params: {
-  branchId: string;
+  branchId?: string | null;
   cashierId: string;
+  organizationId?: string;
   expectedAmount?: number;
   qrValue?: string | null;
   ocrText?: string;
@@ -676,6 +702,7 @@ async function verifyAwashImageLocally(params: {
     const outcome = await processVerification({
       branchId: params.branchId,
       cashierId: params.cashierId,
+      organizationId: params.organizationId,
       provider: 'AWASH',
       txnReference: awashUrlRes.token,
       receiptUrl: awashUrlRes.url,
@@ -705,7 +732,7 @@ async function verifyAwashImageLocally(params: {
 }
 
 async function verifyBoaImageLocally(params: {
-  branchId: string;
+  branchId?: string | null;
   cashierId: string;
   organizationId?: string;
   expectedAmount?: number;
@@ -816,6 +843,7 @@ async function runImageVerificationInner(
     return verifyAwashImageLocally({
       branchId,
       cashierId,
+      organizationId,
       expectedAmount,
       qrValue,
       ocrText: ocrResult?.rawText || '',
@@ -945,6 +973,7 @@ async function runImageVerificationInner(
       const outcome = await processVerification({
         branchId,
         cashierId,
+        organizationId,
         provider: 'CBE',
         txnReference: qrNormalized.txnReference,
         amount: expectedAmount || qrNormalized.amount || undefined,
@@ -985,6 +1014,7 @@ async function runImageVerificationInner(
     const outcome = await processVerification({
       branchId,
       cashierId,
+      organizationId,
       provider: 'CBE',
       txnReference,
       amount: ocrResult?.amount || normalized.amount || undefined,
@@ -1060,6 +1090,7 @@ async function runImageVerificationInner(
       processVerification({
         branchId,
         cashierId,
+        organizationId,
         provider: 'TELEBIRR',
         txnReference: ref,
         expectedAmount,
@@ -1113,6 +1144,7 @@ async function runImageVerificationInner(
     const outcome = await processVerification({
       branchId,
       cashierId,
+      organizationId,
       provider: qrProvider as any,
       txnReference: qrNormalized!.txnReference,
       amount: expectedAmount || qrNormalized!.amount || undefined,
@@ -1188,6 +1220,7 @@ async function runImageVerificationInner(
     return verifyAwashImageLocally({
       branchId,
       cashierId,
+      organizationId,
       expectedAmount,
       qrValue,
       ocrText,
@@ -1323,6 +1356,7 @@ async function runImageVerificationInner(
     return verifyAwashImageLocally({
       branchId,
       cashierId,
+      organizationId,
       expectedAmount,
       qrValue,
       ocrText,
@@ -1476,6 +1510,7 @@ async function runImageVerificationInner(
   const outcome = await processVerification({
     branchId,
     cashierId,
+    organizationId,
     provider: detectedProvider as any,
     txnReference,
     amount: ocrResult?.amount || normalized.amount || undefined,

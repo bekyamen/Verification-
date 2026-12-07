@@ -8,35 +8,37 @@ import { clearUserContextCache } from '../telegram/bot';
 const createCashierSchema = z.object({
   fullName: z.string().trim().min(2, 'Full name must be at least 2 characters'),
   password: z.string().min(4, 'Password must be at least 4 characters'),
+  branchId: z.string().trim().min(1).optional().nullable(),
 });
 
 const updateCashierSchema = z.object({
   fullName: z.string().trim().min(2).optional(),
   password: z.string().min(4, 'Password must be at least 4 characters').optional(),
   active: z.boolean().optional(),
-}).refine((d) => d.fullName !== undefined || d.password !== undefined || d.active !== undefined, {
-  message: 'Provide at least fullName, password, or active status to update',
+  branchId: z.string().trim().min(1).optional().nullable(),
+}).refine((d) => d.fullName !== undefined || d.password !== undefined || d.active !== undefined || d.branchId !== undefined, {
+  message: 'Provide at least fullName, password, active status, or branchId to update',
 });
 
-async function getEffectiveBranchId(organizationId: string, currentBranchId?: string | null): Promise<string> {
-  if (currentBranchId) return currentBranchId;
+async function getEffectiveBranchId(
+  organizationId: string,
+  requestedBranchId?: string | null
+): Promise<string | null> {
+  if (requestedBranchId) {
+    const owned = await prisma.branch.findFirst({
+      where: { id: requestedBranchId, organizationId, archivedAt: null },
+      select: { id: true },
+    });
+    if (owned) return owned.id;
+  }
 
   const branch = await prisma.branch.findFirst({
-    where: { organizationId },
+    where: { organizationId, archivedAt: null },
+    orderBy: { createdAt: 'asc' },
     select: { id: true },
   });
 
-  if (branch) return branch.id;
-
-  const created = await prisma.branch.create({
-    data: {
-      name: 'Main Branch',
-      organizationId,
-    },
-    select: { id: true },
-  });
-
-  return created.id;
+  return branch?.id ?? null;
 }
 
 /**
@@ -95,7 +97,7 @@ export const createCashier = async (req: AuthenticatedRequest, res: Response): P
       return;
     }
 
-    const { fullName, password } = parsed.data;
+    const { fullName, password, branchId: requestedBranchId } = parsed.data;
     const organizationId = req.user?.organizationId;
 
     if (!organizationId) {
@@ -103,12 +105,13 @@ export const createCashier = async (req: AuthenticatedRequest, res: Response): P
       return;
     }
 
-    const branchId = await getEffectiveBranchId(organizationId, req.user?.branchId);
+    const branchId = await getEffectiveBranchId(organizationId, requestedBranchId ?? req.user?.branchId);
 
-    // Password uniqueness: no two cashiers in the same branch may have the same password
+    // Password uniqueness: no two cashiers in the same organization/branch may have the same password
     const existingCashiers = await prisma.user.findMany({
       where: {
-        branchId,
+        organizationId,
+        ...(branchId ? { branchId } : {}),
         role: 'CASHIER',
         passwordHash: { not: '' },
       },
@@ -178,7 +181,7 @@ export const updateCashier = async (req: AuthenticatedRequest, res: Response): P
       return;
     }
 
-    const { fullName, password, active } = parsed.data;
+    const { fullName, password, active, branchId: requestedBranchId } = parsed.data;
     const organizationId = req.user?.organizationId;
     if (!organizationId) {
       res.status(401).json({ error: 'Missing organization context.' });
@@ -205,11 +208,31 @@ export const updateCashier = async (req: AuthenticatedRequest, res: Response): P
       updateData.fullName = fullName;
     }
 
+    let effectiveBranchId = target.branchId;
+    if (requestedBranchId !== undefined) {
+      if (requestedBranchId === null) {
+        updateData.branchId = null;
+        effectiveBranchId = null;
+      } else {
+        const ownedBranch = await prisma.branch.findFirst({
+          where: { id: requestedBranchId, organizationId, archivedAt: null },
+          select: { id: true },
+        });
+        if (!ownedBranch) {
+          res.status(404).json({ error: 'Selected branch not found.' });
+          return;
+        }
+        updateData.branchId = ownedBranch.id;
+        effectiveBranchId = ownedBranch.id;
+      }
+    }
+
     if (password) {
-      const branchId = target.branchId ?? (await getEffectiveBranchId(organizationId, null));
+      const checkBranchId = effectiveBranchId ?? (await getEffectiveBranchId(organizationId, null));
       const siblingCashiers = await prisma.user.findMany({
         where: {
-          branchId,
+          organizationId,
+          ...(checkBranchId ? { branchId: checkBranchId } : {}),
           role: 'CASHIER',
           id: { not: cashierId },
           passwordHash: { not: '' },

@@ -616,6 +616,25 @@ describe('PayProof Telebirr Verification Service', () => {
       assert(formatted.includes('ሐምሌ 11, 2018, 7:55 ከሰዓት'));
       assert(formatted.includes('from verification'));
     });
+
+    it('formats unreadable/invalid Telebirr receipt with clear bilingual retry prompt instead of fake/tampered warning', async () => {
+      const { formatVerificationResult } = await import('../src/telegram/formatter');
+      const formatted = formatVerificationResult({
+        httpStatus: 422,
+        result: {
+          status: 'INVALID_RECEIPT',
+          provider: 'TELEBIRR',
+          txnReference: null,
+          message: 'Telebirr receipt verification failed.',
+        },
+      });
+
+      assert(formatted.includes("Couldn't read the receipt — ደረሰኙን ማንበብ አልቻልንም"));
+      assert(formatted.includes("We couldn't read the payment details from this receipt\\. Upload a clearer photo showing the amount, date, and transaction ID — or forward the SMS text\\."));
+      assert(formatted.includes('የክፍያ ዝርዝሩን ከዚህ ደረሰኝ ማንበብ አልቻልንም። መጠኑ፣ ቀኑ እና የግብይት ቁጥሩ የሚታዩበት ግልጽ ፎቶ ይላኩ — ወይም የSMS ጽሑፉን ያስተላልፉ።'));
+      assert(!formatted.includes('RECEIPT NOT ACCEPTED'));
+      assert(!formatted.includes('fake or tampered'));
+    });
   });
 
   describe('Telebirr Reference Lookup & Failover via PayProof', () => {

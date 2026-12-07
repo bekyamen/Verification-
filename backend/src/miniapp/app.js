@@ -505,6 +505,14 @@ async function submitRegister() {
   // Route by role: business -> admin dashboard, personal -> user dashboard
   if (_profile.role === 'OWNER' || _profile.isAdmin) {
     await navTo('home');
+    if (_profile.needsBranchSetup) {
+      const decl = _profile.declaredBranchCount || _profile.branchCount || 1;
+      const descEl = document.getElementById('modal-branch-setup-desc');
+      if (descEl) {
+        descEl.textContent = `You stated your business has ${decl} ${decl === 1 ? 'branch' : 'branches'}. Add them now or skip and set them up anytime in Profile → Branches.`;
+      }
+      openModal('modal-branch-setup');
+    }
   } else {
     await navTo('verify');
   }
@@ -1169,6 +1177,16 @@ function renderVerifyResult(result) {
     titleText = 'Wrong Receiver — Not Accepted';
     descText = result.message || 'Payment was sent to another person\'s account, not to your business. Do NOT release goods.';
     haptic('warning');
+  } else if (isUnreadable && result.code !== 'UNSUPPORTED_BANK') {
+    borderCol = '#ff453a';
+    bgCol = 'rgba(255, 69, 58, 0.1)';
+    iconText = '❌';
+    titleText = "Couldn't read the receipt — ደረሰኙን ማንበብ አልቻልንም";
+    descText =
+      "We couldn't read the payment details from this receipt. Upload a clearer photo showing the amount, date, and transaction ID — or forward the SMS text.\n\n" +
+      "የክፍያ ዝርዝሩን ከዚህ ደረሰኝ ማንበብ አልቻልንም። መጠኑ፣ ቀኑ እና የግብይት ቁጥሩ የሚታዩበት ግልጽ ፎቶ ይላኩ — ወይም የSMS ጽሑፉን ያስተላልፉ።";
+    if (desc) desc.style.whiteSpace = 'pre-line';
+    haptic('error');
   } else {
     borderCol = '#ff453a';
     bgCol = 'rgba(255, 69, 58, 0.1)';
@@ -1822,7 +1840,7 @@ function renderCashiers() {
         <div class="row-icon ${c.isActive ? 'green' : 'orange'}">👤</div>
         <div class="row-body">
           <strong>${escHtml(c.fullName)}</strong>
-          <span>Branch: ${escHtml(c.branchName || 'Main Branch')}</span>
+          <span>${c.branchName ? `Branch: ${escHtml(c.branchName)}` : 'No branch assigned'}</span>
         </div>
         <span class="badge ${c.isActive ? 'active' : 'inactive'}">${c.isActive ? 'Active' : 'Disabled'}</span>
         <div class="row-actions">
@@ -1999,11 +2017,188 @@ async function loadProfile() {
 
   document.getElementById('pf-phone').textContent    = _profile.phone || '—';
   document.getElementById('pf-org').textContent      = _profile.organizationName || '—';
-  document.getElementById('pf-branch').textContent   = _profile.branchName || 'Main Branch';
+  document.getElementById('pf-branch').textContent   = _profile.branchName || 'Not set';
   document.getElementById('pf-type').textContent     = _profile.accountType || '—';
   document.getElementById('pf-accounts').textContent = `${_profile.accountsCount ?? 0} configured`;
   document.getElementById('pf-cashiers').textContent = `${_profile.cashiersCount ?? 0} active`;
   document.getElementById('pf-tg').textContent       = _profile.telegramLinked ? '🔗 Linked' : 'Not linked';
+
+  const branchSec = document.getElementById('pf-branches-section');
+  if (branchSec) {
+    branchSec.style.display = isAdmin ? 'block' : 'none';
+    if (isAdmin) {
+      await loadMiniappBranches();
+    }
+  }
+}
+
+// ── PROFILE BRANCHES MANAGEMENT ─────────────────────────────────────────────
+let _branches = [];
+let _editingBranchId = null;
+let _deletingBranchState = null;
+
+async function goSetupBranchesFromPrompt() {
+  closeModal('modal-branch-setup');
+  await navTo('profile');
+  openAddBranchModal();
+}
+
+async function loadMiniappBranches() {
+  const listEl = document.getElementById('pf-branches-list');
+  const sumEl = document.getElementById('pf-branches-summary');
+  if (!listEl) return;
+
+  const { ok, data } = await api('GET', '/branches');
+  if (!ok) {
+    listEl.innerHTML = `<div class="card"><div class="card-row no-tap"><div class="row-body"><span>Could not load branches</span></div></div></div>`;
+    return;
+  }
+
+  _branches = Array.isArray(data?.branches) ? data.branches : [];
+  const declared = data?.declaredBranchCount ?? _profile?.declaredBranchCount ?? null;
+  const maxAllowed = data?.maxBranchesAllowed ?? null;
+  if (_profile) _profile.branchCount = data?.branchCount ?? _branches.length;
+
+  if (sumEl) {
+    const parts = [`${_branches.length} ${_branches.length === 1 ? 'branch' : 'branches'} created`];
+    if (declared !== null) parts.push(`Declared: ${declared}`);
+    if (maxAllowed !== null) parts.push(`Plan limit: ${maxAllowed}`);
+    sumEl.textContent = parts.join(' · ');
+  }
+
+  if (_branches.length === 0) {
+    listEl.innerHTML = `<div class="card"><div class="card-row no-tap"><div class="row-body"><strong>No branches yet</strong><span>Tap + Add Branch to set up your first branch.</span></div></div></div>`;
+    return;
+  }
+
+  let html = '<div class="card">';
+  for (const b of _branches) {
+    const isActive = b.status !== 'INACTIVE';
+    html += `
+      <div class="card-row no-tap">
+        <div class="row-icon ${isActive ? 'blue' : 'orange'}">🏪</div>
+        <div class="row-body">
+          <strong>${escHtml(b.name)}</strong>
+          <span>${escHtml(b.location || 'No location')} · ${isActive ? 'Active' : 'Inactive'}</span>
+        </div>
+        <div class="row-actions">
+          <button class="icon-btn" title="Edit Branch" onclick="openEditBranchModal('${b.id}')">✏️</button>
+          <button class="icon-btn danger" title="Delete Branch" onclick="openDeleteBranchModal('${b.id}')">🗑</button>
+        </div>
+      </div>`;
+  }
+  html += '</div>';
+  listEl.innerHTML = html;
+}
+
+function openAddBranchModal() {
+  _editingBranchId = null;
+  clearErrors(['modal-branch-name-err']);
+  document.getElementById('modal-branch-title').textContent = 'Add Branch';
+  document.getElementById('modal-branch-name').value = '';
+  document.getElementById('modal-branch-location').value = '';
+  document.getElementById('modal-branch-phone').value = '';
+  document.getElementById('modal-branch-email').value = '';
+  document.getElementById('modal-branch-status').value = 'ACTIVE';
+  openModal('modal-branch-form');
+}
+
+function openEditBranchModal(branchId) {
+  const b = _branches.find((x) => x.id === branchId);
+  if (!b) return;
+  _editingBranchId = branchId;
+  clearErrors(['modal-branch-name-err']);
+  document.getElementById('modal-branch-title').textContent = 'Edit Branch';
+  document.getElementById('modal-branch-name').value = b.name || '';
+  document.getElementById('modal-branch-location').value = b.location || '';
+  document.getElementById('modal-branch-phone').value = b.phone || '';
+  document.getElementById('modal-branch-email').value = b.email || '';
+  document.getElementById('modal-branch-status').value = b.status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
+  openModal('modal-branch-form');
+}
+
+async function submitBranchFormModal() {
+  clearErrors(['modal-branch-name-err']);
+  const name = document.getElementById('modal-branch-name').value.trim();
+  const location = document.getElementById('modal-branch-location').value.trim() || null;
+  const phone = document.getElementById('modal-branch-phone').value.trim() || null;
+  const email = document.getElementById('modal-branch-email').value.trim() || null;
+  const status = document.getElementById('modal-branch-status').value || 'ACTIVE';
+
+  if (name.length < 2) {
+    showErr('modal-branch-name-err', 'Branch name must be at least 2 characters.');
+    return;
+  }
+
+  setLoading('modal-branch-save-btn', true);
+  const method = _editingBranchId ? 'PATCH' : 'POST';
+  const url = _editingBranchId ? `/branches/${_editingBranchId}` : '/branches';
+  const { ok, data } = await api(method, url, { name, location, phone, email, status });
+  setLoading('modal-branch-save-btn', false);
+
+  if (!ok) {
+    showErr('modal-branch-name-err', data?.error || 'Could not save branch');
+    haptic('error');
+    return;
+  }
+
+  closeModal('modal-branch-form');
+  haptic('success');
+  toast(_editingBranchId ? '✅ Branch updated' : '✅ Branch created');
+  await loadMiniappBranches();
+}
+
+function openDeleteBranchModal(branchId) {
+  const b = _branches.find((x) => x.id === branchId);
+  if (!b) return;
+  _deletingBranchState = { branchId, branch: b, confirmArchive: false };
+  document.getElementById('modal-branch-del-title').textContent = 'Delete Branch?';
+  document.getElementById('modal-branch-del-desc').textContent = `Are you sure you want to delete "${b.name}"?`;
+  document.getElementById('modal-branch-reassign-wrap').style.display = 'none';
+  document.getElementById('modal-branch-del-confirm-btn').textContent = 'Confirm Delete';
+  openModal('modal-branch-delete');
+}
+
+async function confirmDeleteBranchModal() {
+  if (!_deletingBranchState) return;
+  const { branchId, branch, confirmArchive } = _deletingBranchState;
+  const selectEl = document.getElementById('modal-branch-reassign-select');
+  const reassignToBranchId = selectEl && selectEl.offsetParent !== null ? selectEl.value : '';
+
+  setLoading('modal-branch-del-confirm-btn', true);
+  const { ok, status, data } = await api('DELETE', `/branches/${branchId}`, {
+    ...(confirmArchive ? { confirmArchive: true } : {}),
+    ...(reassignToBranchId ? { reassignToBranchId } : {}),
+  });
+  setLoading('modal-branch-del-confirm-btn', false);
+
+  if (!ok && status === 409 && data?.code === 'BRANCH_HAS_LINKED_DATA') {
+    _deletingBranchState.confirmArchive = true;
+    document.getElementById('modal-branch-del-title').textContent = 'Branch Has Linked Data';
+    document.getElementById('modal-branch-del-desc').textContent =
+      `"${branch.name}" has ${data.staffCount ?? 0} staff member(s) and ${data.verificationCount ?? 0} verification(s). Archive (soft-delete) to keep history, or reassign first:`;
+    const others = _branches.filter((x) => x.id !== branchId);
+    const wrap = document.getElementById('modal-branch-reassign-wrap');
+    if (others.length > 0 && wrap && selectEl) {
+      selectEl.innerHTML =
+        '<option value="">Archive without reassigning</option>' +
+        others.map((o) => `<option value="${o.id}">${escHtml(o.name)}</option>`).join('');
+      wrap.style.display = 'block';
+    }
+    document.getElementById('modal-branch-del-confirm-btn').textContent = 'Archive Branch';
+    haptic('warning');
+    return;
+  }
+
+  if (!ok) {
+    toast('❌ ' + (data?.error || 'Could not delete branch'));
+    return;
+  }
+
+  closeModal('modal-branch-delete');
+  haptic('success');
+  toast('Branch archived');
+  await loadMiniappBranches();
 }
 
 // ── LOGOUT ────────────────────────────────────────────────────────────────────

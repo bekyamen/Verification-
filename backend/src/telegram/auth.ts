@@ -15,8 +15,8 @@ export interface TelegramUserContext {
   isAdmin: boolean;
   organizationId: string;
   organizationName: string;
-  branchId: string;
-  branchName: string;
+  branchId: string | null;
+  branchName: string | null;
   telegramId: bigint;
 }
 
@@ -32,7 +32,11 @@ export async function getRegisteredUser(fromId: number | bigint | undefined): Pr
       include: {
         organization: {
           include: {
-            branches: { orderBy: { createdAt: 'asc' }, take: 1 },
+            branches: {
+              where: { archivedAt: null },
+              orderBy: { createdAt: 'asc' },
+              take: 1,
+            },
           },
         },
         branch: true,
@@ -42,10 +46,10 @@ export async function getRegisteredUser(fromId: number | bigint | undefined): Pr
     if (!user) return null;
     if (user.lockedUntil && user.lockedUntil > new Date()) return null;
 
-    let branchId = user.branchId;
-    let branchName = user.branch?.name ?? '';
+    let branchId = user.branch && !(user.branch as any).archivedAt ? user.branchId : null;
+    let branchName = branchId ? (user.branch?.name ?? null) : null;
 
-    // If user's branchId was not set, fallback to organization's first branch
+    // If user's branchId was not set, fallback to organization's first non-archived branch (if any)
     if (!branchId && user.organization?.branches?.[0]) {
       branchId = user.organization.branches[0].id;
       branchName = user.organization.branches[0].name;
@@ -54,8 +58,6 @@ export async function getRegisteredUser(fromId: number | bigint | undefined): Pr
         data: { branchId },
       }).catch(() => {});
     }
-
-    if (!branchId) return null;
 
     const effectiveRole = user.role === 'USER' ? 'OWNER' : user.role;
     const isAdmin = effectiveRole === 'OWNER' || effectiveRole === 'MANAGER';
@@ -68,8 +70,8 @@ export async function getRegisteredUser(fromId: number | bigint | undefined): Pr
       isAdmin,
       organizationId: user.organizationId,
       organizationName: user.organization.name,
-      branchId,
-      branchName: branchName || 'Main Branch',
+      branchId: branchId ?? null,
+      branchName,
       telegramId: user.telegramId!,
     };
   } catch {

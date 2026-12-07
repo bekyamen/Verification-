@@ -54,7 +54,7 @@ function phonesMatch(a: string, b: string): boolean {
 }
 
 export interface VerificationRequest extends NormalizedPayload {
-  branchId: string;
+  branchId?: string | null;
   cashierId: string;
   organizationId?: string;
   skipQuota?: boolean;

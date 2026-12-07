@@ -16,7 +16,7 @@ import { buildQuotaExceededApiMessage } from '../telegram/billingMessages';
 async function recordAwashDuplicateClaim(params: {
   existingClaim: any;
   organizationId?: string | null;
-  branchId: string;
+  branchId?: string | null;
   userId: string;
   tokenHash?: string;
 }): Promise<any> {
@@ -115,30 +115,51 @@ export const processVerification = async (options: VerificationRequest): Promise
     }
 
     const tDb0 = Date.now();
-    const cacheKey = `branch:${branchId}`;
-    const cachedAccounts = accountsCache.get(cacheKey);
+    const orgIdFromOptions = options.organizationId || null;
+    const cacheKey = branchId ? `branch:${branchId}` : orgIdFromOptions ? `org:${orgIdFromOptions}` : null;
+    const cachedAccounts = cacheKey ? accountsCache.get(cacheKey) : null;
 
     // ── Parallel lookup of priorRecord and registeredAccounts ────────────────
-    const priorRecordPromise = prisma.verificationRecord.findUnique({
-      where: {
-        branchId_provider_txnReference: {
-          branchId,
-          provider,
-          txnReference,
-        },
-      },
-    });
+    const priorRecordPromise = branchId
+      ? prisma.verificationRecord.findUnique({
+          where: {
+            branchId_provider_txnReference: {
+              branchId,
+              provider,
+              txnReference,
+            },
+          },
+        })
+      : orgIdFromOptions
+      ? prisma.verificationRecord.findFirst({
+          where: {
+            organizationId: orgIdFromOptions,
+            branchId: null,
+            provider,
+            txnReference,
+          },
+        })
+      : Promise.resolve(null);
 
     const accountsPromise = cachedAccounts !== null
       ? Promise.resolve(cachedAccounts)
-      : prisma.branch.findUnique({
+      : branchId
+      ? prisma.branch.findUnique({
           where: { id: branchId },
           include: { organization: { include: { bankSettlementAccounts: { where: { isActive: true } } } } }
         }).then((branch) => {
           const all = branch?.organization?.bankSettlementAccounts ?? [];
-          accountsCache.set(cacheKey, all);
+          if (cacheKey) accountsCache.set(cacheKey, all);
           return all;
-        });
+        })
+      : orgIdFromOptions
+      ? prisma.bankSettlementAccount.findMany({
+          where: { organizationId: orgIdFromOptions, isActive: true },
+        }).then((all) => {
+          if (cacheKey) accountsCache.set(cacheKey, all);
+          return all;
+        })
+      : Promise.resolve([]);
 
     const [priorRecord, allAccounts] = await Promise.all([
       priorRecordPromise,
@@ -156,31 +177,56 @@ export const processVerification = async (options: VerificationRequest): Promise
     });
 
     // ── Check for Cross-Branch Duplicate in Same Organization ────────────────
-    const orgDup = await prisma.verificationRecord.findFirst({
-      where: {
-        provider,
-        txnReference,
-        status: 'VERIFIED',
-        branch: {
-          organization: {
-            branches: {
-              some: { id: branchId },
-            },
-          },
-        },
-      },
-      include: {
-        branch: {
-          include: {
-            organization: {
-              include: {
-                bankSettlementAccounts: true,
+    const orgDup = branchId
+      ? await prisma.verificationRecord.findFirst({
+          where: {
+            provider,
+            txnReference,
+            status: 'VERIFIED',
+            branch: {
+              organization: {
+                branches: {
+                  some: { id: branchId },
+                },
               },
             },
           },
-        },
-      },
-    });
+          include: {
+            branch: {
+              include: {
+                organization: {
+                  include: {
+                    bankSettlementAccounts: true,
+                  },
+                },
+              },
+            },
+          },
+        })
+      : orgIdFromOptions
+      ? await prisma.verificationRecord.findFirst({
+          where: {
+            provider,
+            txnReference,
+            status: 'VERIFIED',
+            OR: [
+              { organizationId: orgIdFromOptions },
+              { branch: { organizationId: orgIdFromOptions } },
+            ],
+          },
+          include: {
+            branch: {
+              include: {
+                organization: {
+                  include: {
+                    bankSettlementAccounts: true,
+                  },
+                },
+              },
+            },
+          },
+        })
+      : null;
 
     if (orgDup && orgDup.branchId !== branchId) {
       const matchedAccount = orgDup.branch?.organization?.bankSettlementAccounts?.find(
@@ -277,7 +323,7 @@ export const processVerification = async (options: VerificationRequest): Promise
 
     // Reserve 1 verification credit atomically BEFORE calling upstream bank API
     const orgId = options.organizationId || (branchId ? await getOrganizationIdForBranch(branchId) : null);
-    if (!options.skipQuota && branchId && orgId) {
+    if (!options.skipQuota && orgId) {
       const reservation = await reserveVerificationCredit({
         organizationId: orgId,
         userId: cashierId,
@@ -545,55 +591,65 @@ export const processVerification = async (options: VerificationRequest): Promise
     let awashDupRace: any = null;
     const result = await prisma.$transaction(async (tx) => {
       // Query inside transaction to prevent double-counting when racing with PayProof
-      const livePrior = await tx.verificationRecord.findUnique({
-        where: { branchId_provider_txnReference: { branchId, provider, txnReference: canonicalRef } },
-      });
+      const livePrior = branchId
+        ? await tx.verificationRecord.findUnique({
+            where: { branchId_provider_txnReference: { branchId, provider, txnReference: canonicalRef } },
+          })
+        : orgId
+        ? await tx.verificationRecord.findFirst({
+            where: { organizationId: orgId, branchId: null, provider, txnReference: canonicalRef },
+          })
+        : null;
       const wasAlreadyVerified = livePrior?.status === 'VERIFIED';
 
+      const commonFields = {
+        amount: new Prisma.Decimal(storedAmount),
+        expectedAmount: expectedAmount ? new Prisma.Decimal(expectedAmount) : null,
+        receivingAccount: matchedReceiver,
+        senderAccount: providerResult.senderAccount || senderAccount || null,
+        senderName: providerResult.payerName || null,
+        receiverName: resolvedReceiverName || null,
+        tokenHash: claimTokenHash || null,
+        resultCode: providerResult.awashResult || providerResult.code || finalStatus,
+        mismatchReason: providerResult.mismatchReason || null,
+        payerPhone,
+        payerName: providerResult.payerName || null,
+        receiptUrl: storedReceiptUrl,
+        receiptImageUrl: storedReceiptImageUrl,
+        status: dbStatus as any,
+        rawScannedText: storedRawText,
+        ...(isSuccessful ? { verifiedAt: now } : {}),
+      };
+
       // Persist / update the verification record
-      const record = await tx.verificationRecord.upsert({
-        where: { branchId_provider_txnReference: { branchId, provider, txnReference: canonicalRef } },
-        update: {
-          amount: new Prisma.Decimal(storedAmount),
-          expectedAmount: expectedAmount ? new Prisma.Decimal(expectedAmount) : null,
-          receivingAccount: matchedReceiver,
-          senderAccount: providerResult.senderAccount || senderAccount || null,
-          senderName: providerResult.payerName || null,
-          receiverName: resolvedReceiverName || null,
-          tokenHash: claimTokenHash || null,
-          resultCode: providerResult.awashResult || providerResult.code || finalStatus,
-          mismatchReason: providerResult.mismatchReason || null,
-          payerPhone,
-          payerName: providerResult.payerName || null,
-          receiptUrl: storedReceiptUrl,
-          receiptImageUrl: storedReceiptImageUrl,
-          status: dbStatus as any,
-          rawScannedText: storedRawText,
-          ...(isSuccessful ? { verifiedAt: now } : {})
-        },
-        create: {
-          branchId,
-          cashierId,
-          provider,
-          txnReference: canonicalRef,
-          amount: new Prisma.Decimal(storedAmount),
-          expectedAmount: expectedAmount ? new Prisma.Decimal(expectedAmount) : null,
-          receivingAccount: matchedReceiver,
-          senderAccount: providerResult.senderAccount || senderAccount || null,
-          senderName: providerResult.payerName || null,
-          receiverName: resolvedReceiverName || null,
-          tokenHash: claimTokenHash || null,
-          resultCode: providerResult.awashResult || providerResult.code || finalStatus,
-          mismatchReason: providerResult.mismatchReason || null,
-          payerPhone,
-          payerName: providerResult.payerName || null,
-          receiptUrl: storedReceiptUrl,
-          receiptImageUrl: storedReceiptImageUrl,
-          status: dbStatus as any,
-          rawScannedText: storedRawText,
-          ...(isSuccessful ? { verifiedAt: now } : {})
-        }
-      });
+      const record = branchId
+        ? await tx.verificationRecord.upsert({
+            where: { branchId_provider_txnReference: { branchId, provider, txnReference: canonicalRef } },
+            update: commonFields,
+            create: {
+              branchId,
+              organizationId: orgId || null,
+              cashierId,
+              provider,
+              txnReference: canonicalRef,
+              ...commonFields,
+            },
+          })
+        : livePrior
+        ? await tx.verificationRecord.update({
+            where: { id: livePrior.id },
+            data: commonFields,
+          })
+        : await tx.verificationRecord.create({
+            data: {
+              branchId: null,
+              organizationId: orgId || null,
+              cashierId,
+              provider,
+              txnReference: canonicalRef,
+              ...commonFields,
+            },
+          });
 
       // Atomic Awash global claim lock (unique provider+transactionId and unique tokenHash)
       if (provider === 'AWASH' && isSuccessful && (tx as any).providerReceiptClaim && claimTokenHash) {
@@ -603,8 +659,8 @@ export const processVerification = async (options: VerificationRequest): Promise
               provider: 'AWASH',
               transactionId: canonicalRef,
               tokenHash: claimTokenHash,
-              organizationId: orgId || branchId,
-              branchId,
+              organizationId: orgId || branchId || '',
+              branchId: branchId || orgId || '',
               claimedByUserId: cashierId,
               verificationRecordId: record.id,
               amount: new Prisma.Decimal(finalAmount),
@@ -630,8 +686,8 @@ export const processVerification = async (options: VerificationRequest): Promise
         }
       }
 
-      // Update daily ledger only for genuinely new VERIFIED transactions
-      if (finalStatus === 'VERIFIED' && !wasAlreadyVerified) {
+      // Update daily ledger only for genuinely new VERIFIED transactions on an active branch
+      if (branchId && finalStatus === 'VERIFIED' && !wasAlreadyVerified) {
         const today = new Date(new Date().setHours(0,0,0,0));
         await tx.dailyReport.upsert({
           where: { branchId_reportDate: { branchId, reportDate: today } },
@@ -742,9 +798,13 @@ export const processVerification = async (options: VerificationRequest): Promise
       let reservationId: string | undefined;
 
   try {
-        const existing = await prisma.verificationRecord.findUnique({
-          where: { branchId_provider_txnReference: { branchId, provider, txnReference: lookupRef } }
-        });
+        const existing = branchId
+          ? await prisma.verificationRecord.findUnique({
+              where: { branchId_provider_txnReference: { branchId, provider, txnReference: lookupRef } },
+            })
+          : await prisma.verificationRecord.findFirst({
+              where: { organizationId: options.organizationId || null, branchId: null, provider, txnReference: lookupRef },
+            });
         if (existing) {
           await commitVerificationCredit(reservationId, {
             verificationRecordId: existing.id,

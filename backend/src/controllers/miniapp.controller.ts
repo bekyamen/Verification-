@@ -131,7 +131,8 @@ export const miniappAuth = async (req: Request, res: Response): Promise<void> =>
       },
       select: {
         id: true, role: true, organizationId: true, branchId: true,
-        fullName: true, phone: true,
+        fullName: true, phone: true, branchCount: true, declaredBranchCount: true,
+        accountType: true, businessName: true,
       },
     });
 
@@ -158,13 +159,17 @@ export const miniappAuth = async (req: Request, res: Response): Promise<void> =>
       res.status(200).json({
         token,
         user: {
-          id:             linked.id,
-          fullName:       linked.fullName,
-          phone:          linked.phone,
-          role:           effectiveRole,
+          id:                  linked.id,
+          fullName:            linked.fullName,
+          phone:               linked.phone,
+          role:                effectiveRole,
           isAdmin,
-          branchId:       linked.branchId,
-          organizationId: linked.organizationId,
+          accountType:         linked.accountType,
+          businessName:        linked.businessName,
+          branchId:            linked.branchId,
+          branchCount:         linked.branchCount,
+          declaredBranchCount: linked.declaredBranchCount ?? linked.branchCount ?? null,
+          organizationId:      linked.organizationId,
         },
         telegramUser: parsed.user,
       });
@@ -302,6 +307,7 @@ export const miniappMe = async (req: AuthenticatedRequest, res: Response): Promi
       select: {
         id: true, fullName: true, phone: true, role: true, lockedUntil: true,
         branchId: true, organizationId: true, telegramId: true,
+        branchCount: true, declaredBranchCount: true, accountType: true, businessName: true,
         organization: { select: { name: true } },
         branch: { select: { id: true, name: true } },
         _count: { select: { createdAccounts: true } },
@@ -332,17 +338,22 @@ export const miniappMe = async (req: AuthenticatedRequest, res: Response): Promi
 
     res.status(200).json({
       user: {
-        id:               user.id,
-        fullName:         user.fullName,
-        phone:            cleanPhone,
-        role:             effectiveRole,
+        id:                  user.id,
+        fullName:            user.fullName,
+        phone:               cleanPhone,
+        role:                effectiveRole,
         isAdmin,
-        branchId:         user.branchId,
-        organizationId:   user.organizationId,
-        organizationName: user.organization.name,
-        telegramLinked:   user.telegramId !== null,
-        accountCount:     isAdmin ? accountCount : undefined,
-        branch:           user.branch ?? null,
+        accountType:         user.accountType,
+        businessName:        user.businessName,
+        branchId:            user.branchId,
+        branchName:          user.branch?.name ?? null,
+        branchCount:         user.branchCount,
+        declaredBranchCount: user.declaredBranchCount ?? user.branchCount ?? null,
+        organizationId:      user.organizationId,
+        organizationName:    user.organization.name,
+        telegramLinked:      user.telegramId !== null,
+        accountCount:        isAdmin ? accountCount : undefined,
+        branch:              user.branch ?? null,
       },
     });
   } catch (err: any) {

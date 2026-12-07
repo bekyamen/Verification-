@@ -7,6 +7,7 @@ import { accountsCache } from '../utils/verifyCache';
 // ── Invalidate branch cache for org ──────────────────────────────────────────
 async function invalidateOrgCache(organizationId: string): Promise<void> {
   try {
+    accountsCache.delete(`org:${organizationId}`);
     const branches = await prisma.branch.findMany({
       where: { organizationId },
       select: { id: true },

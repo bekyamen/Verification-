@@ -20,6 +20,12 @@ import {
   deleteAccount,
   toggleAccountStatus,
 } from '../controllers/accounts.controller';
+import {
+  getBranches,
+  createBranch,
+  updateBranch,
+  deleteBranch,
+} from '../controllers/branch.controller';
 import { runStatusProviderProbe, getStatusCapabilities } from '../services/statusProbeService';
 import {
   broadcastAnnouncement,
@@ -141,6 +147,12 @@ router.post('/settings/accounts',             requireAuth, requireAdmin, registe
 router.patch('/settings/accounts/:id',        requireAuth, requireAdmin, updateAccount);
 router.delete('/settings/accounts/:id',       requireAuth, requireAdmin, deleteAccount);
 router.patch('/settings/accounts/:id/toggle', requireAuth, requireAdmin, toggleAccountStatus);
+
+// ── Branch Management Endpoints (User-scoped CRUD) ────────────────────────────
+router.get('/branches',       requireAuth, getBranches);
+router.post('/branches',      requireAuth, requireAdmin, createBranch);
+router.patch('/branches/:id', requireAuth, requireAdmin, updateBranch);
+router.delete('/branches/:id', requireAuth, requireAdmin, deleteBranch);
 
 // ── Manager/Owner Reporting Endpoints (Admin Only) ────────────────────────────
 router.get('/reports/daily', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {

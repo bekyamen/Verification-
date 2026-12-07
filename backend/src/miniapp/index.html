@@ -1076,6 +1076,18 @@
     </div>
   </div>
 
+  <!-- Profile: Branches Management Section (Admin Only) -->
+  <div id="pf-branches-section" style="display:none;padding: 4px 14px 10px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <div>
+        <div class="section-label" style="margin:0;">Branches</div>
+        <div id="pf-branches-summary" style="font-size:12px;color:var(--hint);margin-top:2px;">0 branches</div>
+      </div>
+      <button class="btn" onclick="openAddBranchModal()" style="width:auto;padding:8px 13px;font-size:12.5px;">+ Add Branch</button>
+    </div>
+    <div id="pf-branches-list"></div>
+  </div>
+
   <div style="padding: 10px 14px 20px;">
     <button class="btn danger" onclick="logout()">Sign Out</button>
   </div>
@@ -1218,6 +1230,70 @@
     <div class="modal-btn-row">
       <button class="btn ghost" onclick="closeModal('modal-confirm-delete')">Cancel</button>
       <button class="btn danger" id="modal-confirm-ok-btn">Delete</button>
+    </div>
+  </div>
+</div>
+
+<!-- Post-Registration Branch Setup Prompt -->
+<div id="modal-branch-setup" class="modal-overlay" onclick="closeModalOnBg(event, 'modal-branch-setup')">
+  <div class="modal-sheet">
+    <h2>🏪 Set Up Your Branches</h2>
+    <p id="modal-branch-setup-desc">You stated your business has branches. Add them now or skip and set them up later in Profile → Branches.</p>
+    <div class="modal-btn-row" style="margin-top:14px;">
+      <button class="btn ghost" onclick="closeModal('modal-branch-setup')">Skip for Now</button>
+      <button class="btn" onclick="goSetupBranchesFromPrompt()">Set Up Branches Now</button>
+    </div>
+  </div>
+</div>
+
+<!-- Add / Edit Branch Modal -->
+<div id="modal-branch-form" class="modal-overlay" onclick="closeModalOnBg(event, 'modal-branch-form')">
+  <div class="modal-sheet">
+    <h2 id="modal-branch-title">Add Branch</h2>
+    <p>Enter branch details below.</p>
+
+    <label>Branch Name <span class="req">*</span></label>
+    <input id="modal-branch-name" type="text" placeholder="e.g. Bole Branch" />
+    <div id="modal-branch-name-err" class="field-error"></div>
+    <div class="form-gap"></div>
+
+    <label>Address / Location</label>
+    <input id="modal-branch-location" type="text" placeholder="e.g. Bole Road, Addis Ababa" />
+    <div class="form-gap"></div>
+
+    <label>Phone</label>
+    <input id="modal-branch-phone" type="tel" placeholder="0911..." />
+    <div class="form-gap"></div>
+
+    <label>Email</label>
+    <input id="modal-branch-email" type="email" placeholder="branch@business.com" />
+    <div class="form-gap"></div>
+
+    <label>Status</label>
+    <select id="modal-branch-status">
+      <option value="ACTIVE">Active</option>
+      <option value="INACTIVE">Inactive</option>
+    </select>
+
+    <div class="modal-btn-row" style="margin-top:14px;">
+      <button class="btn ghost" onclick="closeModal('modal-branch-form')">Cancel</button>
+      <button class="btn" id="modal-branch-save-btn" onclick="submitBranchFormModal()">Save Branch</button>
+    </div>
+  </div>
+</div>
+
+<!-- Delete Branch / Linked Data Confirmation Modal -->
+<div id="modal-branch-delete" class="modal-overlay" onclick="closeModalOnBg(event, 'modal-branch-delete')">
+  <div class="modal-sheet">
+    <h2 id="modal-branch-del-title">Delete Branch?</h2>
+    <p id="modal-branch-del-desc">Are you sure you want to delete this branch?</p>
+    <div id="modal-branch-reassign-wrap" style="display:none;margin-top:10px;">
+      <label>Reassign linked staff &amp; records to:</label>
+      <select id="modal-branch-reassign-select"></select>
+    </div>
+    <div class="modal-btn-row" style="margin-top:14px;">
+      <button class="btn ghost" onclick="closeModal('modal-branch-delete')">Cancel</button>
+      <button class="btn danger" id="modal-branch-del-confirm-btn" onclick="confirmDeleteBranchModal()">Confirm Delete</button>
     </div>
   </div>
 </div>
@@ -1392,7 +1468,7 @@
 <div id="toast"></div>
 
 <script src="vendor/jsQR.js?v=1" defer></script>
-<script src="app.js?v=9"></script>
+<script src="app.js?v=11"></script>
 <script src="scanner.js?v=9"></script>
 </body>
 </html>

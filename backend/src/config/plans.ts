@@ -16,6 +16,7 @@ export interface PlanDefinition {
   nameAm: string;
   tierRank: number;
   monthlyLimit: number;
+  maxBranches: number | null;
   pricesEtb: Partial<Record<BillingCycleMonths, number>>;
   rolloverAllowed: boolean;
 }
@@ -63,6 +64,10 @@ export function getInternalServerCosts() {
 }
 
 export function getPlansConfig(): Record<PlanCode, PlanDefinition> {
+  const resolveMaxBranches = (envKey: string, fallback: number): number | null => {
+    const val = intEnv(envKey, fallback);
+    return val > 0 ? val : null;
+  };
   return {
     FREE: {
       code: 'FREE',
@@ -70,6 +75,7 @@ export function getPlansConfig(): Record<PlanCode, PlanDefinition> {
       nameAm: 'ነፃ',
       tierRank: 0,
       monthlyLimit: intEnv('PLAN_FREE_LIMIT', 15),
+      maxBranches: resolveMaxBranches('PLAN_FREE_MAX_BRANCHES', 2),
       pricesEtb: { 1: 0 },
       rolloverAllowed: false, // Free tier never rolls over
     },
@@ -79,6 +85,7 @@ export function getPlansConfig(): Record<PlanCode, PlanDefinition> {
       nameAm: 'መሰረታዊ',
       tierRank: 1,
       monthlyLimit: intEnv('PLAN_BASIC_LIMIT', 400),
+      maxBranches: resolveMaxBranches('PLAN_BASIC_MAX_BRANCHES', 5),
       pricesEtb: {
         1: intEnv('PLAN_BASIC_PRICE_1M', 250),
         3: intEnv('PLAN_BASIC_PRICE_3M', 675),
@@ -92,6 +99,7 @@ export function getPlansConfig(): Record<PlanCode, PlanDefinition> {
       nameAm: 'ቢዝነስ',
       tierRank: 2,
       monthlyLimit: intEnv('PLAN_BUSINESS_LIMIT', 1000),
+      maxBranches: resolveMaxBranches('PLAN_BUSINESS_MAX_BRANCHES', 50),
       pricesEtb: {
         1: intEnv('PLAN_BUSINESS_PRICE_1M', 500),
         3: intEnv('PLAN_BUSINESS_PRICE_3M', 1350),

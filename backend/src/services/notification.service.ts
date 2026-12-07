@@ -15,7 +15,7 @@ function getTelegramApi(): Api | null {
 }
 
 export interface CashierVerificationNotificationInput {
-  branchId: string;
+  branchId?: string | null;
   cashierId: string;
   result: any;
 }

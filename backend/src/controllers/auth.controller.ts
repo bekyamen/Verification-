@@ -126,12 +126,13 @@ export const register = async (req: Request, res: Response): Promise<void> => {
     const isBusiness = validatedData.accountType === 'business';
     const role: Role = 'OWNER';
     const businessName = isBusiness ? validatedData.businessName!.trim() : null;
-    const branchCount = isBusiness ? validatedData.branchCount! : null;
+    const branchCount = isBusiness
+      ? validatedData.branchCount!
+      : (validatedData.branchCount ?? null);
 
     const orgName = isBusiness ? businessName! : `Personal - ${validatedData.fullName}`;
 
     let newUser: any;
-    let defaultBranch: any;
     let createdOrg: any;
 
     await prisma.$transaction(async (tx) => {
@@ -171,13 +172,6 @@ export const register = async (req: Request, res: Response): Promise<void> => {
         },
       });
 
-      defaultBranch = await tx.branch.create({
-        data: {
-          name: isBusiness ? 'Main Branch' : 'Personal Space',
-          organizationId: createdOrg.id,
-        },
-      });
-
       newUser = await tx.user.create({
         data: {
           fullName: validatedData.fullName,
@@ -188,10 +182,11 @@ export const register = async (req: Request, res: Response): Promise<void> => {
           accountType: validatedData.accountType,
           businessName,
           branchCount,
+          declaredBranchCount: branchCount,
           telegramId: telegramUserId,
           telegramUserId,
           organizationId: createdOrg.id,
-          branchId: defaultBranch.id,
+          branchId: null,
         },
       });
 
@@ -216,7 +211,7 @@ export const register = async (req: Request, res: Response): Promise<void> => {
       userId: newUser.id,
       role: newUser.role,
       organizationId: newUser.organizationId,
-      branchId: newUser.branchId,
+      branchId: null,
     };
 
     const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '7d' });
@@ -238,11 +233,13 @@ export const register = async (req: Request, res: Response): Promise<void> => {
         accountType: newUser.accountType,
         businessName: newUser.businessName,
         branchCount: newUser.branchCount,
+        declaredBranchCount: newUser.declaredBranchCount,
         organizationId: newUser.organizationId,
         organizationName: createdOrg.name,
-        branchId: newUser.branchId,
-        branchName: defaultBranch.name,
+        branchId: null,
+        branchName: null,
         telegramLinked: true,
+        needsBranchSetup: isBusiness || (branchCount !== null && branchCount >= 1),
       },
     });
   } catch (error: any) {
@@ -526,11 +523,21 @@ export const getMe = async (req: AuthenticatedRequest, res: Response): Promise<v
     const isAdmin = effectiveRole === 'OWNER' || effectiveRole === 'MANAGER';
     let accountsCount = 0;
     let cashiersCount = 0;
+    let actualBranchesCount = 0;
 
     if (isAdmin) {
-      [accountsCount, cashiersCount] = await Promise.all([
+      [accountsCount, cashiersCount, actualBranchesCount] = await Promise.all([
         prisma.bankSettlementAccount.count({ where: { organizationId: user.organizationId } }),
         prisma.user.count({ where: { organizationId: user.organizationId, role: 'CASHIER' } }),
+        typeof (prisma as any).branch?.count === 'function'
+          ? prisma.branch.count({
+              where: {
+                organizationId: user.organizationId,
+                archivedAt: null,
+                OR: [{ userId: user.id }, { userId: null }],
+              },
+            })
+          : Promise.resolve(user.branchCount ?? 0),
       ]);
     }
 
@@ -544,10 +551,13 @@ export const getMe = async (req: AuthenticatedRequest, res: Response): Promise<v
         role: effectiveRole,
         isAdmin,
         accountType: user.accountType,
+        businessName: user.businessName,
         organizationId: user.organizationId,
         organizationName: user.organization.name,
         branchId: user.branchId,
-        branchName: user.branch?.name,
+        branchName: user.branch?.name ?? null,
+        branchCount: isAdmin ? (actualBranchesCount > 0 ? actualBranchesCount : user.branchCount) : undefined,
+        declaredBranchCount: user.declaredBranchCount ?? user.branchCount ?? null,
         telegramLinked: user.telegramId !== null,
         accountsCount: isAdmin ? accountsCount : undefined,
         cashiersCount: isAdmin ? cashiersCount : undefined,
@@ -863,10 +873,14 @@ export const telegramPhoneLogin = async (req: Request, res: Response): Promise<v
         phone: user.phone,
         role: effectiveRole,
         isAdmin,
+        accountType: user.accountType,
+        businessName: user.businessName,
         organizationId: user.organizationId,
         organizationName: user.organization?.name,
         branchId: user.branchId,
-        branchName: user.branch?.name,
+        branchName: user.branch?.name ?? null,
+        branchCount: user.branchCount,
+        declaredBranchCount: user.declaredBranchCount ?? user.branchCount ?? null,
         telegramLinked: true,
         accountsCount: user._count?.createdAccounts ?? 0,
       },

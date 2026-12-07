@@ -459,16 +459,18 @@ export function formatVerificationResult({ httpStatus, result }: FormatOptions):
         return formatAccountNotRegistered(result);
       }
 
-      const hasRef      = ref && ref !== '?' && ref.trim().length > 1;
-      const hasProvider = provider && provider !== '?' && provider.trim().length > 1;
+      if (result.code === 'RECEIPT_TOO_OLD' || result.code === 'RECEIPT_EXPIRED') {
+        return (
+          `⏱️ *${esc('Receipt Expired / ጊዜው አልፏል')}*\n\n` +
+          `${message || esc('This receipt is older than the allowed limit.')}\n` +
+          `🏦 Provider: \`${esc(provider)}\``
+        );
+      }
 
       return (
-        `🚫 *UNVERIFIED — RECEIPT NOT ACCEPTED*\n\n` +
-        `⛔ This receipt could *not* be verified and may be *fake or tampered*\\.\n\n` +
-        (message ? `📋 Reason: _${message}_\n\n` : '') +
-        `🏦 Provider: ${hasProvider ? `\`${esc(provider)}\`` : '_Unknown_'}\n` +
-        `🔖 Reference: ${hasRef ? `\`${esc(ref)}\`` : '*⚠️ Not found / Invalid*'}\n\n` +
-        `_Do NOT accept this payment\\. Contact support if you believe this is an error\\._`
+        `❌ *${esc("Couldn't read the receipt — ደረሰኙን ማንበብ አልቻልንም")}*\n\n` +
+        `${esc("We couldn't read the payment details from this receipt. Upload a clearer photo showing the amount, date, and transaction ID — or forward the SMS text.")}\n\n` +
+        `${esc("የክፍያ ዝርዝሩን ከዚህ ደረሰኝ ማንበብ አልቻልንም። መጠኑ፣ ቀኑ እና የግብይት ቁጥሩ የሚታዩበት ግልጽ ፎቶ ይላኩ — ወይም የSMS ጽሑፉን ያስተላልፉ።")}`
       );
     }
 

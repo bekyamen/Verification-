@@ -400,7 +400,7 @@ async function sendTyping(ctx: Context): Promise<void> {
 
 async function verifyText(
   text: string,
-  branchId: string,
+  branchId: string | null,
   cashierId: string,
   expectedAmount?: number,
   organizationId?: string,
@@ -451,7 +451,7 @@ export function createBot(): Bot {
       await ctx.reply(
         `👋 *Welcome back, ${escMd(firstName)}\\!*\n\n` +
         `🏢 *Business:* ${escMd(userCtx.organizationName)}\n` +
-        `📍 *Branch:* ${escMd(userCtx.branchName)}\n` +
+        `📍 *Branch:* ${escMd(userCtx.branchName || 'Not set')}\n` +
         `👔 *Role:* ${roleLabel}\n\n` +
         `You are ready to verify receipts\\! Send me:\n` +
         `📸 A *photo* of a CBE or Telebirr receipt\n` +
@@ -530,7 +530,7 @@ export function createBot(): Bot {
         `👤 *Your Active Session:*\n` +
         `• Name: ${escMd(userCtx.fullName)}\n` +
         `• Business: ${escMd(userCtx.organizationName)}\n` +
-        `• Branch: ${escMd(userCtx.branchName)}\n` +
+        `• Branch: ${escMd(userCtx.branchName || 'Not set')}\n` +
         `• Role: ${userCtx.isAdmin ? '👑 Business Admin' : '👤 Cashier'}\n`;
     } else {
       msg += `⚠️ _Your Telegram account is not yet connected to a business\\. Tap below to register or log in\\._`;
@@ -1041,7 +1041,10 @@ export function createBot(): Bot {
             }
           });
 
-          accountsCache.delete(`branch:${userCtx.branchId}`);
+          if (userCtx.branchId) {
+            accountsCache.delete(`branch:${userCtx.branchId}`);
+          }
+          accountsCache.delete(`org:${userCtx.organizationId}`);
           logger.info(`[telegram] registered account provider=${provider} account=${accountNumber} org=${userCtx.organizationId}`);
 
           await ctx.reply(
