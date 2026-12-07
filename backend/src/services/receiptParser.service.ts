@@ -6,6 +6,107 @@ import os from 'os';
 import path from 'path';
 import fs from 'fs';
 
+const TELEBIRR_STOP_WORDS = new Set([
+  'COMPLETED',
+  'SUCCESSFUL',
+  'TRANSFERRED',
+  'TRANSACTION',
+  'BENEFICIARY',
+  'AVAILABLE',
+  'TELEBIRR',
+  'ETHIOTELECOM',
+  'DOWNLOAD',
+  'REFERENCE',
+  'ACCOUNT',
+  'DETAILS',
+  'TRANSFER',
+  'RECEIVED',
+  'CREDITED',
+  'PAYMENT',
+  'RECEIPT',
+  'INVOICE',
+  'MERCHANT',
+  'AMOUNT',
+  'SERVICE',
+  'NUMBER',
+  'STATUS',
+  'SETTLED',
+]);
+
+function isValidTelebirrCandidate(token: string): boolean {
+  const upper = token.toUpperCase();
+  if (upper.length < 8 || upper.length > 18) return false;
+  if (TELEBIRR_STOP_WORDS.has(upper)) return false;
+  if (/(?:ETB|BIRR)$/i.test(upper)) return false;
+  if (/^\d{4}(?:AM|PM)$/i.test(upper) || /^\d{6,8}(?:AM|PM)$/i.test(upper)) return false;
+  // Require both letters and digits, or at least not a pure English word
+  const hasLetter = /[A-Z]/.test(upper);
+  const hasDigit = /\d/.test(upper);
+  return hasLetter && hasDigit;
+}
+
+export function looksLikeTelebirrText(rawText: string): boolean {
+  const upper = rawText.toUpperCase().replace(/\s+/g, ' ');
+  return (
+    /TELEBIRR|TE1EBIRR|TELEB1RR|TELEBINR|TEIEBIRR/.test(upper) ||
+    /ETHIO\s*TELECOM|ETHIOTELECOM|ETHI0\s*TELEC0M|TRANSACTIONINFO\.ETHIOTELECOM/.test(upper) ||
+    upper.includes('TRANSACTION NUMBER') ||
+    upper.includes('TRANSACTION TO') ||
+    upper.includes('TRANSFER MONEY') ||
+    upper.includes('PAYER TELEBIRR') ||
+    upper.includes('CREDITED PARTY') ||
+    upper.includes('SETTLED AMOUNT') ||
+    upper.includes('TOTAL PAID AMOUNT') ||
+    (upper.includes('TRANSACTION TIME') && upper.includes('TRANSACTION TYPE')) ||
+    (upper.includes('YOU HAVE TRANSFERRED') && upper.includes('ETB')) ||
+    (upper.includes('YOU HAVE RECEIVED') && upper.includes('ETB'))
+  );
+}
+
+export function extractTelebirrReference(rawText: string): string | null {
+  if (!rawText) return null;
+  const upper = rawText.toUpperCase().replace(/\s+/g, ' ');
+
+  // 0. Telebirr receipt portal URL
+  const urlMatch = rawText.match(/ethiotelecom\.et\/receipt\/([A-Z0-9]{6,20})/i);
+  if (urlMatch?.[1] && isValidTelebirrCandidate(urlMatch[1])) {
+    return urlMatch[1].toUpperCase();
+  }
+
+  // 1. Strictly labeled patterns (require NUMBER/NO/ID/REF so "Transaction Completed" doesn't false-match)
+  const labelRegexes = [
+    /(?:TRANSACTION|TXN)\s*(?:NUMB(?:ER)?|NO\.?|ID|REF(?:ERENCE)?)\s*(?:IS)?\s*[:;\-|\s.]*\b([A-Z0-9]{8,18})\b/g,
+    /(?:RECEIPT|INVOICE|ORDER)\s*(?:NUMB(?:ER)?|NO\.?|ID)\s*(?:IS)?\s*[:;\-|\s.]*\b([A-Z0-9]{8,18})\b/g,
+    /(?:REF(?:ERENCE)?)\s*(?:NUMB(?:ER)?|NO\.?|ID)\s*(?:IS)?\s*[:;\-|\s.]*\b([A-Z0-9]{8,18})\b/g,
+  ];
+  for (const re of labelRegexes) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(upper)) !== null) {
+      if (m[1] && isValidTelebirrCandidate(m[1])) {
+        return m[1].toUpperCase();
+      }
+    }
+  }
+
+  // 2. Same-line or next-line value right after "Transaction Number" / "Receipt No" when OCR splits columns
+  const multiLineMatch = rawText.match(
+    /(?:Transaction|Txn|Receipt)\s*(?:Number|No\.?|ID|Ref(?:erence)?)\s*[:;\-|]?\s*(?:\r?\n\s*|\s+)([A-Z0-9]{8,18})\b/i
+  );
+  if (multiLineMatch?.[1] && isValidTelebirrCandidate(multiLineMatch[1])) {
+    return multiLineMatch[1].toUpperCase();
+  }
+
+  // 3. Standalone Telebirr alphanumeric reference (8-14 chars, contains both letters & digits)
+  const candidates = upper.match(/\b(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{8,14}\b/g) || [];
+  for (const cand of candidates) {
+    if (isValidTelebirrCandidate(cand)) {
+      return cand;
+    }
+  }
+
+  return null;
+}
+
 export const parseRawText = (rawText: string): ExtractedReceiptData => {
   const normalizedText = rawText.toUpperCase().replace(/\s+/g, ' ');
 
@@ -15,7 +116,7 @@ export const parseRawText = (rawText: string): ExtractedReceiptData => {
 
   // Amount extraction helper
   // Handles formats like:
-  //   "ETB 6.00", "6.00 ETB", "AMOUNT: 1,500.00"
+  //   "ETB 6.00", "6.00 ETB", "AMOUNT: 1,500.00", "Settled Amount 500 Birr"
   //   "-6 . 0 0 (ETB)"  <- Telebirr app receipt (sender view, OCR-spaced digits)
   const extractAmount = (text: string): number | null => {
     // Pre-process: collapse OCR-space-padded decimals like "-6 . 0 0" => "6.00"
@@ -23,13 +124,19 @@ export const parseRawText = (rawText: string): ExtractedReceiptData => {
       return intPart.replace(/[\s,]/g, '') + '.' + decPart.replace(/\s/g, '');
     });
 
+    const settledMatch = collapsed.match(/(?:SETTLED|TRANSFERRED|TOTAL\s+PAID)\s*AMOUNT[:\s)]*(-?[\d,]+(?:\.\d{1,2})?)/i);
+    if (settledMatch && settledMatch[1]) {
+      const n = parseFloat(settledMatch[1].replace(/,/g, ''));
+      if (!isNaN(n) && n > 0) return Math.abs(n);
+    }
+
     // Keyword-anchored patterns - also match "(ETB)" with optional parens
     const anchored =
       collapsed.match(/(?:ETB|BIRR|AMOUNT|PAID)[:\s)]*(-?[\d,]+(?:\.\d{1,2})?)/i) ||
       collapsed.match(/(-?[\d,]+(?:\.\d{1,2})?)\s*[\[(]?\s*(?:ETB|BIRR)\s*[\])]?/i);
     if (anchored && anchored[1]) {
       const n = parseFloat(anchored[1].replace(/,/g, ''));
-      if (!isNaN(n)) return Math.abs(n); // always positive (sender view is negative)
+      if (!isNaN(n) && n > 0) return Math.abs(n); // always positive (sender view is negative)
     }
 
     // Fallback: any properly-formatted decimal number
@@ -83,8 +190,30 @@ export const parseRawText = (rawText: string): ExtractedReceiptData => {
     amount = extractAmount(normalizedText);
   }
 
-  // Heuristics for CBE
-  else if (normalizedText.includes('CBE') || normalizedText.includes('COMMERCIAL BANK') || normalizedText.includes('FT')) {
+  // Heuristics for CBE Birr (checked BEFORE Commercial Bank of Ethiopia)
+  else if (
+    /\bCBE\s*BIRR\b/.test(normalizedText) ||
+    normalizedText.includes('CBEBIRR') ||
+    normalizedText.includes('CBEPAY1.CBE.COM.ET')
+  ) {
+    provider = 'CBE_BIRR';
+    txnReference = extractTelebirrReference(rawText);
+    amount = extractAmount(normalizedText);
+  }
+
+  // Heuristics for Telebirr (checked BEFORE loose 'FT' matching so words like AFTER/GIFT/FTB never steal Telebirr receipts)
+  else if (looksLikeTelebirrText(rawText)) {
+    provider = 'TELEBIRR';
+    txnReference = extractTelebirrReference(rawText);
+    amount = extractAmount(normalizedText);
+  }
+
+  // Heuristics for CBE (requires CBE keyword or actual FT+alphanumeric reference, never substring 'FT' inside words)
+  else if (
+    /\bCBE\b/.test(normalizedText) ||
+    normalizedText.includes('COMMERCIAL BANK') ||
+    /\bFT\s*[A-Z0-9]{8,14}\b/.test(normalizedText)
+  ) {
     provider = 'CBE';
     // 1. Standard FT reference (8-14 alphanumeric characters)
     const cbeRefMatch = normalizedText.match(/\b(FT[A-Z0-9]{8,14})\b/);
@@ -105,28 +234,6 @@ export const parseRawText = (rawText: string): ExtractedReceiptData => {
           const altMatch = normalizedText.match(/\b(F[T|7|I|1][A-Z0-9]{8,14})\b/);
           if (altMatch) txnReference = 'FT' + altMatch[1].slice(2);
         }
-      }
-    }
-    amount = extractAmount(normalizedText); 
-  } 
-  
-  // Heuristics for Telebirr
-  else if (
-    normalizedText.includes('TELEBIRR') || 
-    normalizedText.includes('ETHIO TELECOM') ||
-    normalizedText.includes('TRANSACTION NUMBER') ||
-    normalizedText.includes('TRANSACTION TO') ||
-    normalizedText.includes('TRANSFER MONEY')
-  ) {
-    provider = 'TELEBIRR';
-    // 1. Labeled transaction number
-    const telebirrLabelMatch = normalizedText.match(/(?:TRANSACTION|TXN)\s*(?:NUMB(?:ER)?|NO|ID)?[:\s.]+([A-Z0-9]{8,18})/);
-    if (telebirrLabelMatch) {
-      txnReference = telebirrLabelMatch[1];
-    } else {
-      const telebirrMatch = normalizedText.match(/\b(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*[0-9])[A-Z0-9]{10,14}\b/);
-      if (telebirrMatch) {
-        txnReference = telebirrMatch[0];
       }
     }
     amount = extractAmount(normalizedText);
@@ -189,7 +296,9 @@ async function initOcrScheduler(): Promise<void> {
       for (let i = 0; i < WORKER_COUNT; i++) {
         const worker = await createWorker('eng', 1, workerOptions);
         await worker.setParameters({
-          tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
+          // PSM.AUTO handles multi-column receipt cards, headers, banners, and QR blocks
+          // much more reliably than PSM.SINGLE_BLOCK.
+          tessedit_pageseg_mode: PSM.AUTO,
         });
         newScheduler.addWorker(worker);
       }
@@ -234,26 +343,70 @@ export async function terminateOcrWorkers(): Promise<void> {
   }
 }
 
+interface PreprocessOptions {
+  targetWidth: number;
+  upscaleMinWidth?: number;
+  contrastBoost?: boolean;
+  binarize?: boolean;
+}
+
 /**
  * Pre-process an image buffer with sharp:
- *  - Auto-rotate (EXIF)
- *  - Resize to targetWidth (preserving aspect ratio)
- *  - Convert to grayscale
- *  - Normalize contrast
- *  - Fast PNG compression (level 1)
+ *  - Auto-rotate (EXIF) & flatten transparency on white
+ *  - Auto-detect dark-mode screenshots and invert blue channel to dark-on-white
+ *  - Preserve native crisp glyphs (only upscale tiny thumbnails when upscaleMinWidth is requested)
+ *  - Normalize contrast and emit lossless fast PNG
  */
-async function preprocessImage(buf: Buffer, targetWidth: number): Promise<Buffer> {
+async function preprocessImage(buf: Buffer, targetWidthOrOpts: number | PreprocessOptions): Promise<Buffer> {
+  const opts: PreprocessOptions =
+    typeof targetWidthOrOpts === 'number' ? { targetWidth: targetWidthOrOpts } : targetWidthOrOpts;
+
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const sharpMod = require('sharp');
-    const sharpFn: (input: Buffer) => any = sharpMod.default ?? sharpMod;
-    return await sharpFn(buf)
-      .rotate()
-      .resize({ width: targetWidth, withoutEnlargement: true })
-      .grayscale()
-      .normalize()
-      .jpeg({ quality: 85 })
-      .toBuffer() as Buffer;
+    const sharpFn: (input: Buffer, options?: any) => any = sharpMod.default ?? sharpMod;
+
+    const base = sharpFn(buf, { failOn: 'none' }).rotate().flatten({ background: '#ffffff' });
+    const meta = await base.metadata().catch(() => ({ width: 0, height: 0, channels: 3 }));
+    const srcWidth = meta?.width || 0;
+
+    // Detect predominantly dark images (dark-mode Telebirr/phone screenshots)
+    let isDarkMode = false;
+    try {
+      const stats = await base.clone().resize(64, 64, { fit: 'fill' }).grayscale().stats();
+      const meanLuma = stats?.channels?.[0]?.mean ?? 200;
+      isDarkMode = meanLuma < 115;
+    } catch {
+      isDarkMode = false;
+    }
+
+    let pipeline = base;
+    if (opts.upscaleMinWidth && srcWidth > 0 && srcWidth < opts.upscaleMinWidth) {
+      pipeline = pipeline.resize({ width: opts.upscaleMinWidth, kernel: 'lanczos3' });
+    } else {
+      pipeline = pipeline.resize({ width: opts.targetWidth, withoutEnlargement: true });
+    }
+
+    if (isDarkMode) {
+      // In dark-mode Telebirr screenshots, extracting the blue channel before negating
+      // turns BOTH light-on-dark body text AND white-on-green banner amounts into crisp black-on-white.
+      pipeline = (meta?.channels ?? 3) >= 3
+        ? pipeline.extractChannel('blue').negate()
+        : pipeline.grayscale().negate({ alpha: false });
+    } else {
+      pipeline = pipeline.grayscale();
+    }
+    pipeline = pipeline.normalize();
+
+    if (opts.contrastBoost) {
+      pipeline = pipeline.linear(1.35, -35).sharpen({ sigma: 0.85 });
+    }
+
+    if (opts.binarize) {
+      pipeline = pipeline.threshold(155);
+    }
+
+    return await pipeline.png({ compressionLevel: 1 }).toBuffer() as Buffer;
   } catch {
     return buf;
   }
@@ -271,6 +424,23 @@ async function runOcrJob(imgBuf: Buffer): Promise<string> {
   return res?.data?.text ?? '';
 }
 
+function mergeParsedCandidates(primary: ExtractedReceiptData, secondary: ExtractedReceiptData): ExtractedReceiptData {
+  const bestProvider =
+    primary.provider && primary.provider !== 'UNKNOWN'
+      ? primary.provider
+      : secondary.provider || 'UNKNOWN';
+  const bestRef = primary.txnReference || secondary.txnReference || null;
+  const bestAmount = primary.amount || secondary.amount || null;
+  const combinedRaw = [primary.rawText, secondary.rawText].filter(Boolean).join('\n');
+
+  return {
+    provider: bestProvider,
+    txnReference: bestRef,
+    amount: bestAmount,
+    rawText: primary.rawText?.trim() ? combinedRaw : secondary.rawText,
+  };
+}
+
 export const parseFileBuffer = async (fileBuffer: Buffer, mimetype: string): Promise<ExtractedReceiptData> => {
   if (mimetype === 'application/pdf') {
     try {
@@ -284,22 +454,43 @@ export const parseFileBuffer = async (fileBuffer: Buffer, mimetype: string): Pro
     }
   }
 
-  // Two-tier Image OCR
+  // Multi-tier Image OCR
   try {
-    // Tier 1: 1000px fast scan
-    const tier1Buf = await preprocessImage(fileBuffer, 1000);
+    // Tier 1: Preserve native resolution up to 1400px (avoid upscaling ringing unless image is tiny <420px)
+    const tier1Buf = await preprocessImage(fileBuffer, { targetWidth: 1400, upscaleMinWidth: 420 });
     const text1 = await runOcrJob(tier1Buf);
     let parsed = parseRawText(text1);
 
-    // Tier 2: 1500px detailed scan only if no txnReference found
-    if (!parsed.txnReference) {
-      const tier2Buf = await preprocessImage(fileBuffer, 1500);
+    // Tier 2: Upscaled (1600px) contrast-boosted pass if reference or provider is still missing
+    if (!parsed.txnReference || parsed.provider === 'UNKNOWN') {
+      const tier2Buf = await preprocessImage(fileBuffer, {
+        targetWidth: 1600,
+        upscaleMinWidth: 1200,
+        contrastBoost: true,
+      });
       const text2 = await runOcrJob(tier2Buf);
       if (text2 && text2.trim().length > 0) {
         const parsed2 = parseRawText(text2);
-        if (parsed2.txnReference || !parsed.provider || parsed.provider === 'UNKNOWN') {
-          parsed = parsed2;
-        }
+        parsed = parsed2.txnReference
+          ? mergeParsedCandidates(parsed2, parsed)
+          : mergeParsedCandidates(parsed, parsed2);
+      }
+    }
+
+    // Tier 3: Binarized pass for low-contrast / stylized receipt banners when reference is still missing
+    if (!parsed.txnReference) {
+      const tier3Buf = await preprocessImage(fileBuffer, {
+        targetWidth: 1600,
+        upscaleMinWidth: 1200,
+        contrastBoost: true,
+        binarize: true,
+      });
+      const text3 = await runOcrJob(tier3Buf);
+      if (text3 && text3.trim().length > 0) {
+        const parsed3 = parseRawText(text3);
+        parsed = parsed3.txnReference
+          ? mergeParsedCandidates(parsed3, parsed)
+          : mergeParsedCandidates(parsed, parsed3);
       }
     }
 

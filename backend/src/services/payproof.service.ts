@@ -231,14 +231,18 @@ export async function uploadReceiptToPayProof(
     throw new Error('PAYPROOF_API_KEY / PAYPROOF_SECRET_KEY is not configured on the server.');
   }
 
-  // Pre-process and resize with sharp before upload for optimal transfer speed
+  // Pre-process, auto-rotate EXIF, flatten alpha, and resize with sharp while preserving crisp text/QR edges
   let bufferToUpload = imageBuffer;
+  let uploadedContentType = mimetype || 'image/jpeg';
   if (!skipResize && mimetype.startsWith('image/')) {
     try {
       bufferToUpload = await sharp(imageBuffer, { failOn: 'none' })
-        .resize({ width: 1080, withoutEnlargement: true, fastShrinkOnLoad: true })
-        .jpeg({ quality: 75 })
+        .rotate()
+        .flatten({ background: '#ffffff' })
+        .resize({ width: 1400, height: 2800, fit: 'inside', withoutEnlargement: true, fastShrinkOnLoad: true })
+        .jpeg({ quality: 90 })
         .toBuffer();
+      uploadedContentType = 'image/jpeg';
     } catch (sharpErr: any) {
       logger.warn(`[PayProof] Image pre-resize skipped: ${sharpErr.message}`);
     }
@@ -247,7 +251,7 @@ export async function uploadReceiptToPayProof(
   const formData = new FormData();
   formData.append('images[]', bufferToUpload, {
     filename,
-    contentType: 'image/jpeg',
+    contentType: uploadedContentType,
   });
   if (qrPayload) {
     formData.append('qr_payload', qrPayload);
@@ -941,8 +945,19 @@ export async function verifyReceiptWithPayProof(
   } catch (err: any) {
     const durationMs = Date.now() - t0;
     const httpStatus = err?.response?.status;
+    const errCode = String(err?.code || '').toUpperCase();
     const is402 = httpStatus === 402;
-    const isTimeout = err.message?.toLowerCase().includes('timeout');
+    const isTimeout = errCode === 'ECONNABORTED' || errCode === 'ETIMEDOUT' || /timeout/i.test(err?.message || '');
+    const isNetworkErr =
+      ['ECONNRESET', 'ECONNREFUSED', 'ENOTFOUND', 'ERR_NETWORK', 'EAI_AGAIN'].includes(errCode) ||
+      /socket hang up|network error/i.test(err?.message || '');
+    const isUpstreamHttp =
+      httpStatus === 401 ||
+      httpStatus === 403 ||
+      httpStatus === 408 ||
+      httpStatus === 429 ||
+      (typeof httpStatus === 'number' && httpStatus >= 500);
+    const isUpstreamFailure = is402 || isTimeout || isNetworkErr || isUpstreamHttp;
     const providerLabel =
       fallbackProvider === 'AWASH'
         ? 'Awash Bank'
@@ -961,8 +976,8 @@ export async function verifyReceiptWithPayProof(
     return {
       success: false,
       verified: false,
-      status: is402 || isTimeout ? 'FAILED_UPSTREAM' : 'INVALID_RECEIPT',
-      code: is402 ? 'SUBSCRIPTION_EXPIRED' : isTimeout ? 'TIMEOUT' : 'ERROR',
+      status: isUpstreamFailure ? 'FAILED_UPSTREAM' : 'INVALID_RECEIPT',
+      code: is402 ? 'SUBSCRIPTION_EXPIRED' : isTimeout ? 'TIMEOUT' : isUpstreamFailure ? 'UPSTREAM_ERROR' : 'ERROR',
       provider: fallbackProvider,
       reference: '',
       txnReference: '',

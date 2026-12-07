@@ -2,12 +2,17 @@ import { Response } from 'express';
 import { Prisma } from '@prisma/client';
 import { AuthenticatedRequest } from '../types';
 import { verifyTextSchema, verifyUrlSchema, verifyManualSchema } from '../validators/verification.validator';
-import { parseRawText } from '../services/receiptParser.service';
+import { parseRawText, parseFileBuffer, extractTelebirrReference, looksLikeTelebirrText } from '../services/receiptParser.service';
 import { processVerification } from '../services/verification.service';
 import { dissectPayload } from '../services/linkDissector';
 import { parseBoaReferenceAndSuffix } from '../services/verifyAbyssinia';
 import { runImageVerification } from '../services/imageVerify.service';
-import { verifyReceiptWithPayProof, PayProofProvider } from '../services/payproof.service';
+import { decodeReceiptQr } from '../services/qrDecoder';
+import {
+  verifyReceiptWithPayProof,
+  verifyTelebirrReferenceViaPayProof,
+  PayProofProvider,
+} from '../services/payproof.service';
 import prisma from '../utils/prisma';
 import logger from '../utils/logger';
 import { buildDuplicateMessage } from '../utils/duplicateFormatter';
@@ -566,6 +571,47 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
           onProgress: wantsStream ? (stage) => sendStreamEvent({ stage }) : undefined,
         }
       );
+
+      const canFallbackToLocalTelebirrOcr =
+        allowedProviders.includes('TELEBIRR') &&
+        outcome.code !== 'UNSUPPORTED_BANK' &&
+        outcome.code !== 'RECEIPT_TOO_OLD' &&
+        outcome.code !== 'SUBSCRIPTION_EXPIRED' &&
+        (outcome.status === 'INVALID_RECEIPT' || outcome.status === 'FAILED_UPSTREAM');
+
+      if (canFallbackToLocalTelebirrOcr) {
+        const [qrVal, ocrVal] = await Promise.all([
+          decodeReceiptQr(req.file.buffer, req.file.mimetype || 'image/jpeg').catch(() => null),
+          parseFileBuffer(req.file.buffer, req.file.mimetype || 'image/jpeg').catch(() => null),
+        ]);
+
+        const qrNorm = qrVal ? dissectPayload(qrVal) : null;
+        const qrRef =
+          qrNorm?.provider === 'TELEBIRR' && qrNorm.txnReference
+            ? qrNorm.txnReference
+            : qrVal
+            ? extractTelebirrReference(qrVal)
+            : null;
+        const ocrRef =
+          ocrVal &&
+          (!ocrVal.provider || ocrVal.provider === 'TELEBIRR' || ocrVal.provider === 'UNKNOWN') &&
+          (ocrVal.provider === 'TELEBIRR' || isTelebirrReq || looksLikeTelebirrText(ocrVal.rawText || ''))
+            ? ocrVal.txnReference || extractTelebirrReference(ocrVal.rawText || '')
+            : null;
+
+        const fallbackRef = qrRef || ocrRef;
+        if (fallbackRef) {
+          logger.info(`[PayProof] Image OCR failed (${outcome.status}); retrying with locally extracted Telebirr ref ${fallbackRef}`);
+          const refOutcome = await verifyTelebirrReferenceViaPayProof(fallbackRef, {
+            expectedAmount,
+            registeredAccounts,
+            onProgress: wantsStream ? (stage) => sendStreamEvent({ stage }) : undefined,
+          });
+          if (refOutcome.status !== 'FAILED_UPSTREAM' || outcome.status === 'INVALID_RECEIPT') {
+            outcome = refOutcome;
+          }
+        }
+      }
     } catch (ppErr: any) {
       await releaseVerificationCredit(reservationId, `PayProof error: ${ppErr?.message || 'unknown'}`);
       throw ppErr;

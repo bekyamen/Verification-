@@ -14,7 +14,7 @@
  *  - Single [perf] timing log line
  */
 
-import { parseFileBuffer } from './receiptParser.service';
+import { parseFileBuffer, extractTelebirrReference, looksLikeTelebirrText } from './receiptParser.service';
 import { decodeReceiptQr } from './qrDecoder';
 import { dissectPayload } from './linkDissector';
 import { parseReceiptLink } from './receiptLink';
@@ -551,9 +551,9 @@ export async function quickDetectProviderWithQr(
   const qrPromise = decodeReceiptQr(buffer, mimetype).catch(() => null);
   const colorProvider = await detectBrandByColor(buffer, mimetype);
 
-  // If color already identifies Telebirr or CBE, give QR a brief 180ms window to yield qrPayload
-  // instead of blocking 550ms on non-QR SMS screenshots
-  const qrBudgetMs = colorProvider !== 'UNKNOWN' ? 180 : 450;
+  // If color already identifies Telebirr or CBE, give QR a short window to yield qrPayload
+  // while keeping fast-path latency low on non-QR SMS screenshots
+  const qrBudgetMs = colorProvider !== 'UNKNOWN' ? 280 : 450;
   let timer: NodeJS.Timeout | undefined;
   const qr = await Promise.race([
     qrPromise,
@@ -1032,34 +1032,67 @@ async function runImageVerificationInner(
     return { status: outcome.status, result: outcome.result };
   }
 
-  // Fast Path: When Telebirr is detected or explicit, route straight to PayProof!
-  // No local QR decode, no Tesseract OCR, no CPU competition — sub-2s response.
+  // Fast Path: When Telebirr is detected or explicit, try PayProof first.
+  // Only short-circuit when PayProof returns a definitive verdict on a parsed receipt;
+  // if PayProof cannot read the screenshot or errors upstream, fall through to local QR + OCR.
+  const isDefinitivePayProofOutcome = (outcome: VerificationOutcome | null): boolean => {
+    const st = outcome?.result?.status;
+    const code = outcome?.result?.code;
+    if (!st) return false;
+    if (
+      st === 'VERIFIED' ||
+      st === 'FLAGGED_DUPLICATE' ||
+      st === 'AMOUNT_MISMATCH' ||
+      st === 'ACCOUNT_NOT_REGISTERED' ||
+      st === 'WRONG_RECEIVER'
+    ) {
+      return true;
+    }
+    if (code === 'SUBSCRIPTION_EXPIRED' || code === 'RECEIPT_TOO_OLD' || code === 'RECEIPT_EXPIRED') {
+      return true;
+    }
+    if (code === 'UNSUPPORTED_BANK' && explicitProvider === 'TELEBIRR') {
+      return true;
+    }
+    return false;
+  };
+
+  let ppRawAttempted = false;
+  let ppRawFallback: VerificationOutcome | null = null;
   if (effectiveProvider === 'TELEBIRR' && hasPP) {
+    ppRawAttempted = true;
     const pp = await handlePayProofVerification(
       buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress, ['TELEBIRR'], detectedQrPayload
     );
-    if (pp) {
+    if (pp && isDefinitivePayProofOutcome(pp)) {
       logger.info(`[perf] path=telebirr-direct-pp status=${pp.result?.status} total=${Date.now() - t0}ms`);
       return pp;
     }
-    // PayProof gave no usable answer: fall through to existing flow
+    ppRawFallback = pp;
+    logger.info(
+      `[image-verify] PayProof image attempt non-definitive (${pp?.result?.status || 'null'}:${pp?.result?.code || 'none'}) — running local QR/OCR fallback`
+    );
   }
 
-  // 1. PayProof fallback, memoized (one upload max), started only for Telebirr
+  // 1. PayProof fallback for auto-detected cases where raw image wasn't uploaded yet
   let ppPromise: Promise<VerificationOutcome | null> | null = null;
   const runPayProof = () =>
-    (ppPromise ??= handlePayProofVerification(buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress, ['TELEBIRR'], detectedQrPayload)
-      .catch(() => null));
-  if (hasPP && effectiveProvider === 'TELEBIRR') {
+    ppRawAttempted
+      ? Promise.resolve(ppRawFallback)
+      : (ppPromise ??= handlePayProofVerification(buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress, ['TELEBIRR'], detectedQrPayload)
+          .catch(() => null));
+  if (hasPP && effectiveProvider === 'TELEBIRR' && !ppRawAttempted) {
     runPayProof();
   }
 
-  // 2. QR and OCR run in parallel, QR time-boxed to 1200ms
+  // 2. QR and OCR run in parallel (reuse detectedQrPayload if already decoded)
   const ocrPromise = parseFileBuffer(buffer, mimetype).catch(() => null);
-  const fullQrPromise = decodeReceiptQr(buffer, mimetype).catch(() => null);
+  const fullQrPromise = detectedQrPayload
+    ? Promise.resolve(detectedQrPayload)
+    : decodeReceiptQr(buffer, mimetype).catch(() => null);
   const qrPromise = Promise.race([
     fullQrPromise,
-    new Promise<null>((r) => setTimeout(() => r(null), 1200)),
+    new Promise<null>((r) => setTimeout(() => r(null), 1500)),
   ]);
 
   // 3. First Telebirr reference wins
@@ -1067,58 +1100,81 @@ async function runImageVerificationInner(
     if (!q) return null;
     const n = dissectPayload(q);
     if (n.provider === 'TELEBIRR' && n.txnReference) return n.txnReference;
-    const m = q.match(/receipt\/([A-Z0-9]{8,12})/i) || q.match(/\b(?=[A-Z0-9]*\d)([A-Z]{2,3}[A-Z0-9]{6,8})\b/i);
-    return m ? m[1].toUpperCase() : null;
+    if (n.provider && n.provider !== 'UNKNOWN' && n.provider !== 'TELEBIRR') return null;
+    return extractTelebirrReference(q);
   });
 
   const refFromOcr = ocrPromise.then((o) => {
     if (!o) return null;
-    if (o.provider === 'TELEBIRR' || /TELEBIRR|ETHIO TELECOM/i.test(o.rawText || '')) {
-      if (o.txnReference) return o.txnReference;
-      const m = (o.rawText || '').match(/\b(?=[A-Z0-9]*\d)([A-Z]{2,3}[A-Z0-9]{6,8})\b/i);
-      return m ? m[1].toUpperCase() : null;
+    if (o.provider && o.provider !== 'TELEBIRR' && o.provider !== 'UNKNOWN') {
+      return null;
+    }
+    if (
+      o.provider === 'TELEBIRR' ||
+      effectiveProvider === 'TELEBIRR' ||
+      looksLikeTelebirrText(o.rawText || '')
+    ) {
+      return o.txnReference || extractTelebirrReference(o.rawText || '');
     }
     return null;
   });
 
   const ref = await firstUsable<string>([refFromQr, refFromOcr], (v) => !!v);
 
-  // 4. Direct portal lookup raced against PayProof
-  if (ref && directTelebirrAvailable()) {
+  // 4. Verify locally extracted Telebirr reference via direct Ethio Telecom portal and/or PayProof reference lookup
+  if (ref && (directTelebirrAvailable() || hasPP)) {
     try { onProgress?.('checking_bank'); } catch {}
-    const direct: Promise<VerificationOutcome | null> = Promise.race([
-      processVerification({
-        branchId,
-        cashierId,
-        organizationId,
-        provider: 'TELEBIRR',
-        txnReference: ref,
-        expectedAmount,
-        rawText: 'DIRECT_LOOKUP', // no receiptImageUrl on purpose
-        skipQuota: true,
-      }),
-      new Promise<null>((r) => setTimeout(() => r(null), 3500)),
-    ])
+    const settledOcr = await Promise.race([
+      ocrPromise,
+      new Promise<null>((r) => setTimeout(() => r(null), 200)),
+    ]);
+    const rawFallbackText = [detectedQrPayload, settledOcr?.rawText].filter(Boolean).join('\n') || 'DIRECT_LOOKUP';
+
+    const refVerification: Promise<VerificationOutcome | null> = processVerification({
+      branchId,
+      cashierId,
+      organizationId,
+      provider: 'TELEBIRR',
+      txnReference: ref,
+      amount: settledOcr?.amount || undefined,
+      expectedAmount,
+      rawText: rawFallbackText,
+      receiptImageUrl: 'UPLOADED_FILE_PROOF',
+      skipQuota: true,
+    })
       .then((o: any) => {
         if (o && o.status !== 502 && o.result?.status !== 'FAILED_UPSTREAM') {
-          recordDirectTelebirrSuccess();
+          if (directTelebirrAvailable()) recordDirectTelebirrSuccess();
           return { status: o.status, result: o.result };
         }
-        recordDirectTelebirrFailure();
-        return null;
+        if (directTelebirrAvailable()) recordDirectTelebirrFailure();
+        return o ? { status: o.status, result: o.result } : null;
       })
       .catch(() => {
-        recordDirectTelebirrFailure();
+        if (directTelebirrAvailable()) recordDirectTelebirrFailure();
         return null;
       });
 
+    const candidates: Promise<VerificationOutcome | null>[] = [refVerification];
+    if (!ppRawAttempted && hasPP) {
+      candidates.push(
+        runPayProof().then((pp) => (pp && isDefinitivePayProofOutcome(pp) ? pp : null))
+      );
+    }
+
     const winner = await firstUsable<VerificationOutcome>(
-      [direct, ...(hasPP ? [runPayProof()] : [])],
-      (v) => !!v
+      candidates,
+      (v) => Boolean(v && v.status !== 502 && v.result?.status !== 'FAILED_UPSTREAM')
     );
     if (winner) {
-      logger.info(`[perf] path=direct-or-pp ref=${ref} status=${winner.result?.status} total=${Date.now() - t0}ms`);
+      logger.info(`[perf] path=telebirr-ref-or-pp ref=${ref} status=${winner.result?.status} total=${Date.now() - t0}ms`);
       return winner;
+    }
+
+    const refFallback = await refVerification;
+    if (refFallback) {
+      logger.info(`[perf] path=telebirr-ref-fallback ref=${ref} status=${refFallback.result?.status} total=${Date.now() - t0}ms`);
+      return refFallback;
     }
   }
 
@@ -1192,10 +1248,10 @@ async function runImageVerificationInner(
       detectedProvider = 'CBE_BIRR';
     } else if (/BANK\s*OF\s*ABYSSINIA|ABYSSINIA|WITHIN\s*BOA|CS\.BANKOFABYSSINIA\.COM|\bBOA\b/i.test(ocrText)) {
       detectedProvider = 'BOA';
-    } else if (/CBE|COMMERCIAL BANK|\bFT[A-Z0-9]{8,14}\b/i.test(ocrText)) {
-      detectedProvider = 'CBE';
-    } else if (/TELEBIRR|ETHIO TELECOM/i.test(ocrText)) {
+    } else if (looksLikeTelebirrText(ocrText)) {
       detectedProvider = 'TELEBIRR';
+    } else if (/\bCBE\b|COMMERCIAL BANK|\bFT[A-Z0-9]{8,14}\b/i.test(ocrText)) {
+      detectedProvider = 'CBE';
     }
   }
 
@@ -1303,13 +1359,18 @@ async function runImageVerificationInner(
     });
   }
 
-  // If OCR indicates Telebirr, await PayProof fallback
-  if (detectedProvider === 'TELEBIRR' && hasPP) {
-    logger.info('[image-verify] OCR detected Telebirr — awaiting PayProof fallback...');
+  // If OCR indicates Telebirr and PayProof wasn't attempted on the raw image yet,
+  // check PayProof only if it returns a definitive verdict; otherwise continue to ref lookup.
+  if (detectedProvider === 'TELEBIRR' && hasPP && !ppRawAttempted) {
+    logger.info('[image-verify] OCR detected Telebirr — checking PayProof...');
     const ppResult = await runPayProof();
-    if (ppResult) {
+    if (ppResult && isDefinitivePayProofOutcome(ppResult)) {
       logger.info(`[perf] Telebirr verified via PayProof post-OCR in total=${Date.now() - t0}ms`);
       return ppResult;
+    }
+    if (ppResult) {
+      ppRawFallback = ppResult;
+      ppRawAttempted = true;
     }
   }
 
@@ -1320,6 +1381,8 @@ async function runImageVerificationInner(
     if (ftMatch) {
       txnReference = ftMatch[1].toUpperCase();
     }
+  } else if (detectedProvider === 'TELEBIRR') {
+    txnReference = ocrResult?.txnReference || extractTelebirrReference(ocrText);
   } else {
     txnReference = ocrResult?.txnReference || null;
   }
@@ -1439,10 +1502,11 @@ async function runImageVerificationInner(
     const isCbeBirrOcr = /CBE\s*BIRR|CBEBIRR|CBEPAY1\.CBE\.COM\.ET/i.test(ocrText);
     const mentionsLocalOnlyBank =
       !isCbeBirrOcr &&
-      /(?:CBE|COMMERCIAL\s*BANK|BOA|ABYSSINIA|ZEMEN|M-?PESA|SIINQEE)/i.test(ocrText);
-    // If PayProof can resolve Telebirr/Awash/Dashen/CBE Birr receipts (never Commercial Bank CBE or BOA), check PayProof result
+      /(?:\bCBE\b|COMMERCIAL\s*BANK|\bBOA\b|ABYSSINIA|\bZEMEN\b|M-?PESA|SIINQEE)/i.test(ocrText);
+    // If PayProof hasn't run on the raw image yet and can resolve Telebirr/Awash/Dashen/CBE Birr, try once
     if (
       hasPP &&
+      !ppRawAttempted &&
       !mentionsLocalOnlyBank &&
       (!effectiveProvider ||
         effectiveProvider === 'TELEBIRR' ||
@@ -1460,11 +1524,16 @@ async function runImageVerificationInner(
             organizationId,
             expectedAmount,
             onProgress,
-            ['TELEBIRR', 'AWASH', 'DASHEN', 'CBE_BIRR']
+            ['TELEBIRR', 'AWASH', 'DASHEN', 'CBE_BIRR'],
+            qrValue || detectedQrPayload
           );
       if (ppFallback) {
         return ppFallback;
       }
+    }
+
+    if (ppRawFallback && (ppRawFallback.status === 502 || ppRawFallback.result?.status === 'FAILED_UPSTREAM')) {
+      return ppRawFallback;
     }
 
     const totalMs = Date.now() - t0;
@@ -1482,26 +1551,19 @@ async function runImageVerificationInner(
     };
   }
 
-  // Final verification call (CBE, or Telebirr fallback)
+  // Final verification call (CBE, or Telebirr via direct portal / PayProof reference lookup)
   try { onProgress?.('checking_bank'); } catch {}
 
-  // If Telebirr, prioritize PayProof and avoid direct scraping when unreachable from this network
-  if (detectedProvider === 'TELEBIRR') {
-    if (hasPP) {
-      const ppResult = await runPayProof();
-      if (ppResult) return ppResult;
-    }
-    if (!directTelebirrAvailable()) {
-      return {
-        status: 502,
-        result: {
-          status: 'FAILED_UPSTREAM',
-          message: 'Telebirr verification service is currently unreachable. Please retry shortly.',
-          provider: 'TELEBIRR',
-          txnReference,
-        },
-      };
-    }
+  if (detectedProvider === 'TELEBIRR' && !directTelebirrAvailable() && !hasPP) {
+    return {
+      status: 502,
+      result: {
+        status: 'FAILED_UPSTREAM',
+        message: 'Telebirr verification service is currently unreachable. Please retry shortly.',
+        provider: 'TELEBIRR',
+        txnReference,
+      },
+    };
   }
 
   const combinedRawText = [qrValue, ocrText].filter(Boolean).join('\n');
@@ -1525,13 +1587,14 @@ async function runImageVerificationInner(
     skipQuota: true,
   });
 
-  // If Telebirr direct verification was unreachable and PayProof is available, failover to PayProof
+  // If Telebirr direct verification failed and PayProof raw image wasn't tried yet, failover to PayProof
   if (
     detectedProvider === 'TELEBIRR' &&
     (outcome.status === 502 || outcome.result?.status === 'FAILED_UPSTREAM') &&
-    hasPP
+    hasPP &&
+    !ppRawAttempted
   ) {
-    logger.info('[image-verify] Telebirr direct verification unreachable — failing over to PayProof API...');
+    logger.info('[image-verify] Telebirr reference lookup failed upstream — failing over to PayProof image API...');
     const ppResult = await runPayProof();
     if (ppResult) return ppResult;
   }

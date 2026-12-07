@@ -100,47 +100,48 @@ export const decodeReceiptQr = async (buffer: Buffer, mimetype: string): Promise
             }
         };
 
-        // Rotate first (EXIF orientation), cap at 1400px, and reuse this base buffer
-        const { data: baseBuffer, info: baseInfo } = await sharp(imageBuffer)
+        // Rotate first (EXIF orientation), flatten transparency onto white, and preserve tall portrait width
+        const { data: baseBuffer, info: baseInfo } = await sharp(imageBuffer, { failOn: 'none' })
             .rotate()
-            .resize({ width: 1400, height: 1400, fit: 'inside', withoutEnlargement: true })
+            .flatten({ background: '#ffffff' })
+            .resize({ width: 1400, height: 2800, fit: 'inside', withoutEnlargement: true })
             .toBuffer({ resolveWithObject: true });
 
-        // Pass 1: 900px copy, no inversion (fastest path)
-        const small = (baseInfo.width <= 900 && baseInfo.height <= 900)
+        // Pass 1: preserve up to 1050px width (don't crush tall portrait screenshots to ~400px wide)
+        const small = (baseInfo.width <= 1050 && baseInfo.height <= 2200)
             ? baseBuffer
             : await sharp(baseBuffer)
-                .resize({ width: 900, height: 900, fit: 'inside', withoutEnlargement: true })
+                .resize({ width: 1050, height: 2200, fit: 'inside', withoutEnlargement: true })
                 .toBuffer();
 
         let qrUrl = await runDecode(small, 'dontInvert');
         if (qrUrl) return qrUrl;
 
-        // Pass 2: 900px grayscale + contrast boost
+        // Pass 2: grayscale + contrast boost
         await yieldCpu();
         const pass2Buffer = await sharp(small).grayscale().linear(1.5, -0.2).toBuffer();
         qrUrl = await runDecode(pass2Buffer, 'dontInvert');
         if (qrUrl) return qrUrl;
 
-        // Pass 3: crop lower half of portrait receipts (using rotated base image)
+        // Pass 3: crop lower half of portrait receipts at higher detail (where Telebirr/CBE/Awash/BOA QR sits)
         await yieldCpu();
-        if (baseInfo.height > baseInfo.width * 1.2) {
-            const top = Math.floor(baseInfo.height / 2);
+        if (baseInfo.height > baseInfo.width * 1.15) {
+            const top = Math.floor(baseInfo.height * 0.45);
             const crop = await sharp(baseBuffer)
                 .extract({ left: 0, top, width: baseInfo.width, height: baseInfo.height - top })
-                .resize({ width: 900, height: 900, fit: 'inside', withoutEnlargement: true })
+                .resize({ width: 1200, height: 1400, fit: 'inside', withoutEnlargement: true })
                 .toBuffer();
             qrUrl = await runDecode(crop, 'dontInvert');
             if (qrUrl) return qrUrl;
         }
 
-        // Pass 4: inverted / challenging codes on fast 900px buffer
+        // Pass 4: inverted / dark-mode QR codes on fast buffer
         await yieldCpu();
         qrUrl = await runDecode(small, 'attemptBoth');
         if (qrUrl) return qrUrl;
 
-        // Pass 5 (extreme last resort): full base buffer without inverted double-scan
-        if (baseInfo.width > 900 || baseInfo.height > 900) {
+        // Pass 5 (last resort): full base buffer without inverted double-scan
+        if (baseInfo.width > 1050 || baseInfo.height > 2200) {
             await yieldCpu();
             return await runDecode(baseBuffer, 'dontInvert');
         }

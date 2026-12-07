@@ -261,6 +261,8 @@
         const ctx = canvas.getContext('2d');
         if (!ctx) return resolve(fileOrBlob);
 
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, w, h);
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(img, 0, 0, w, h);
