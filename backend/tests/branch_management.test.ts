@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import crypto from 'crypto';
 import prisma from '../src/utils/prisma';
 import { register } from '../src/controllers/auth.controller';
+import { createCashier } from '../src/controllers/cashiers.controller';
 import {
   listUserBranches,
   createUserBranch,
@@ -454,5 +455,73 @@ describe('Branch Management & No Default Main Branch', () => {
     );
     assert.equal(listAfter.branches.length, 1);
     assert.equal(listAfter.branches[0].name, 'New Store');
+  });
+
+  it('auto-assigns cashier when owner has 1 branch and requires/assigns selected branch when owner has 2+ branches', async () => {
+    const origBranchFindMany = prisma.branch.findMany;
+    const origUserFindMany = prisma.user.findMany;
+    const origUserCreate = prisma.user.create;
+
+    try {
+      let currentBranches = [{ id: 'br-only', name: 'Bole Main' }];
+      prisma.branch.findMany = (async () => currentBranches) as any;
+      prisma.user.findMany = (async () => []) as any;
+      prisma.user.create = (async (args: any) => ({
+        id: 'cash-new',
+        fullName: args.data.fullName,
+        role: args.data.role,
+        branchId: args.data.branchId,
+        createdAt: new Date(),
+        branch: currentBranches.find((b) => b.id === args.data.branchId) ?? null,
+      })) as any;
+
+      // 1 branch: omits branchId -> auto-assigned cleanly
+      const reqSingle: any = {
+        user: { userId: 'owner-1', role: 'OWNER', organizationId: 'org-1' },
+        body: { fullName: 'Cashier One', password: 'pass1234' },
+      };
+      const resSingle = createMockRes();
+      await createCashier(reqSingle, resSingle);
+      assert.equal(resSingle.statusCode, 201);
+      assert.equal(resSingle.body.cashier.branchId, 'br-only');
+      assert.equal(resSingle.body.cashier.branchName, 'Bole Main');
+
+      // 2 branches: omitting branchId -> 400 prompt to select a branch
+      currentBranches = [
+        { id: 'br-1', name: 'Bole' },
+        { id: 'br-2', name: 'Piassa' },
+      ];
+      const reqMissingBranch: any = {
+        user: { userId: 'owner-1', role: 'OWNER', organizationId: 'org-1' },
+        body: { fullName: 'Cashier Two', password: 'pass5678' },
+      };
+      const resMissingBranch = createMockRes();
+      await createCashier(reqMissingBranch, resMissingBranch);
+      assert.equal(resMissingBranch.statusCode, 400);
+
+      // 2 branches: supplying valid branchId -> assigns chosen branch
+      const reqChosen: any = {
+        user: { userId: 'owner-1', role: 'OWNER', organizationId: 'org-1' },
+        body: { fullName: 'Cashier Two', password: 'pass5678', branchId: 'br-2' },
+      };
+      const resChosen = createMockRes();
+      await createCashier(reqChosen, resChosen);
+      assert.equal(resChosen.statusCode, 201);
+      assert.equal(resChosen.body.cashier.branchId, 'br-2');
+      assert.equal(resChosen.body.cashier.branchName, 'Piassa');
+
+      // 2 branches: invalid branchId -> 404
+      const reqInvalid: any = {
+        user: { userId: 'owner-1', role: 'OWNER', organizationId: 'org-1' },
+        body: { fullName: 'Cashier Three', password: 'pass9999', branchId: 'br-other-org' },
+      };
+      const resInvalid = createMockRes();
+      await createCashier(reqInvalid, resInvalid);
+      assert.equal(resInvalid.statusCode, 404);
+    } finally {
+      prisma.branch.findMany = origBranchFindMany;
+      prisma.user.findMany = origUserFindMany;
+      prisma.user.create = origUserCreate;
+    }
   });
 });

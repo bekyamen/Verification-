@@ -41,6 +41,41 @@ async function getEffectiveBranchId(
   return branch?.id ?? null;
 }
 
+async function resolveOwnerBranchForCashier(params: {
+  organizationId: string;
+  userId?: string;
+  requestedBranchId?: string | null;
+}): Promise<{ ok: true; branchId: string | null } | { ok: false; statusCode: number; error: string }> {
+  const { organizationId, userId, requestedBranchId } = params;
+  const branches = await prisma.branch.findMany({
+    where: {
+      organizationId,
+      archivedAt: null,
+      ...(userId ? { OR: [{ userId }, { userId: null }] } : {}),
+    },
+    orderBy: { createdAt: 'asc' },
+    select: { id: true },
+  });
+
+  if (requestedBranchId) {
+    const match = branches.find((b) => b.id === requestedBranchId);
+    if (!match) {
+      return { ok: false, statusCode: 404, error: 'Selected branch was not found.' };
+    }
+    return { ok: true, branchId: match.id };
+  }
+
+  if (branches.length === 1) {
+    return { ok: true, branchId: branches[0].id };
+  }
+
+  if (branches.length > 1) {
+    return { ok: false, statusCode: 400, error: 'Please select a branch to assign this cashier to.' };
+  }
+
+  return { ok: true, branchId: null };
+}
+
 /**
  * GET /api/cashiers
  * Admin lists all cashiers in their business.
@@ -105,7 +140,16 @@ export const createCashier = async (req: AuthenticatedRequest, res: Response): P
       return;
     }
 
-    const branchId = await getEffectiveBranchId(organizationId, requestedBranchId ?? req.user?.branchId);
+    const branchResolution = await resolveOwnerBranchForCashier({
+      organizationId,
+      userId: req.user?.userId,
+      requestedBranchId: requestedBranchId ?? undefined,
+    });
+    if (!branchResolution.ok) {
+      res.status(branchResolution.statusCode).json({ error: branchResolution.error });
+      return;
+    }
+    const branchId = branchResolution.branchId;
 
     // Password uniqueness: no two cashiers in the same organization/branch may have the same password
     const existingCashiers = await prisma.user.findMany({
@@ -215,7 +259,12 @@ export const updateCashier = async (req: AuthenticatedRequest, res: Response): P
         effectiveBranchId = null;
       } else {
         const ownedBranch = await prisma.branch.findFirst({
-          where: { id: requestedBranchId, organizationId, archivedAt: null },
+          where: {
+            id: requestedBranchId,
+            organizationId,
+            archivedAt: null,
+            ...(req.user?.userId ? { OR: [{ userId: req.user.userId }, { userId: null }] } : {}),
+          },
           select: { id: true },
         });
         if (!ownedBranch) {

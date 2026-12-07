@@ -1801,11 +1801,17 @@ function openConfirmDeleteAccount(id, num) {
 }
 
 // ── CASHIERS MANAGEMENT (ADMIN) ──────────────────────────────────────────────
+let _cashierBranches = [];
+
 async function loadCashiers() {
   const container = document.getElementById('cashiers-list');
   container.innerHTML = `<div style="text-align:center;padding:30px 0"><div class="spinner" style="margin:auto"></div></div>`;
 
-  const { ok, data } = await api('GET', '/cashiers');
+  const [cashierRes, branchRes] = await Promise.all([
+    api('GET', '/cashiers'),
+    api('GET', '/branches').catch(() => ({ ok: false, data: null })),
+  ]);
+  const { ok, data } = cashierRes;
   if (!ok) {
     toast('Failed to load cashiers');
     container.innerHTML = `<div style="text-align:center;padding:20px;color:var(--destructive)">Could not load cashiers.</div>`;
@@ -1813,6 +1819,7 @@ async function loadCashiers() {
   }
 
   _cashiers = data.cashiers || [];
+  _cashierBranches = branchRes.ok && Array.isArray(branchRes.data?.branches) ? branchRes.data.branches : [];
   renderCashiers();
 }
 
@@ -1847,7 +1854,7 @@ function renderCashiers() {
           <button class="icon-btn" title="Toggle Status" onclick="toggleCashier('${c.id}', ${c.isActive})">
             ${c.isActive ? '⏸' : '▶'}
           </button>
-          <button class="icon-btn" title="Edit / Reset Password" onclick="openEditCashierModal('${c.id}', '${escHtml(c.fullName)}')">✏️</button>
+          <button class="icon-btn" title="Edit / Reset Password" onclick="openEditCashierModal('${c.id}', '${escHtml(c.fullName)}', '${escHtml(c.branchId || '')}')">✏️</button>
           <button class="icon-btn danger" title="Delete Cashier" onclick="openConfirmDeleteCashier('${c.id}', '${escHtml(c.fullName)}')">🗑</button>
         </div>
       </div>`;
@@ -1858,16 +1865,34 @@ function renderCashiers() {
 }
 
 function openAddCashierModal() {
-  clearErrors(['modal-add-cashier-name-err', 'modal-add-cashier-pwd-err']);
+  clearErrors(['modal-add-cashier-name-err', 'modal-add-cashier-pwd-err', 'modal-add-cashier-branch-err']);
   document.getElementById('modal-add-cashier-name').value = '';
   document.getElementById('modal-add-cashier-pwd').value = '';
+
+  const branchWrap = document.getElementById('modal-add-cashier-branch-wrap');
+  const branchSelect = document.getElementById('modal-add-cashier-branch');
+  if (branchWrap && branchSelect) {
+    if (_cashierBranches.length > 1) {
+      branchSelect.innerHTML =
+        '<option value="">Select a branch...</option>' +
+        _cashierBranches
+          .map((b) => `<option value="${b.id}">${escHtml(b.name)}${b.location ? ` (${escHtml(b.location)})` : ''}</option>`)
+          .join('');
+      branchWrap.style.display = 'block';
+    } else {
+      branchSelect.innerHTML = '';
+      branchWrap.style.display = 'none';
+    }
+  }
   openModal('modal-add-cashier');
 }
 
 async function submitAddCashierModal() {
-  clearErrors(['modal-add-cashier-name-err', 'modal-add-cashier-pwd-err']);
+  clearErrors(['modal-add-cashier-name-err', 'modal-add-cashier-pwd-err', 'modal-add-cashier-branch-err']);
   const fullName = document.getElementById('modal-add-cashier-name').value.trim();
   const password = document.getElementById('modal-add-cashier-pwd').value;
+  const branchSelect = document.getElementById('modal-add-cashier-branch');
+  const selectedBranchId = branchSelect ? branchSelect.value : '';
 
   let valid = true;
   if (!fullName || fullName.length < 2) {
@@ -1878,13 +1903,28 @@ async function submitAddCashierModal() {
     showErr('modal-add-cashier-pwd-err', 'Password must be at least 4 characters');
     valid = false;
   }
+  if (_cashierBranches.length > 1 && !selectedBranchId) {
+    showErr('modal-add-cashier-branch-err', 'Please select a branch');
+    valid = false;
+  }
   if (!valid) {
     haptic('error');
     return;
   }
 
+  const branchId =
+    _cashierBranches.length > 1
+      ? selectedBranchId
+      : _cashierBranches.length === 1
+      ? _cashierBranches[0].id
+      : undefined;
+
   setLoading('modal-add-cashier-btn', true);
-  const { ok, status, data } = await api('POST', '/cashiers', { fullName, password });
+  const { ok, status, data } = await api('POST', '/cashiers', {
+    fullName,
+    password,
+    ...(branchId ? { branchId } : {}),
+  });
   setLoading('modal-add-cashier-btn', false);
 
   if (!ok) {
@@ -1905,11 +1945,28 @@ async function submitAddCashierModal() {
 }
 
 let _editingCashierId = null;
-function openEditCashierModal(id, fullName) {
+function openEditCashierModal(id, fullName, currentBranchId) {
   _editingCashierId = id;
   clearErrors(['modal-edit-cashier-name-err', 'modal-edit-cashier-pwd-err']);
   document.getElementById('modal-edit-cashier-name').value = fullName;
   document.getElementById('modal-edit-cashier-pwd').value = '';
+
+  const branchWrap = document.getElementById('modal-edit-cashier-branch-wrap');
+  const branchSelect = document.getElementById('modal-edit-cashier-branch');
+  if (branchWrap && branchSelect) {
+    if (_cashierBranches.length > 1) {
+      branchSelect.innerHTML =
+        '<option value="">Select a branch...</option>' +
+        _cashierBranches
+          .map((b) => `<option value="${b.id}">${escHtml(b.name)}${b.location ? ` (${escHtml(b.location)})` : ''}</option>`)
+          .join('');
+      branchSelect.value = currentBranchId || '';
+      branchWrap.style.display = 'block';
+    } else {
+      branchSelect.innerHTML = '';
+      branchWrap.style.display = 'none';
+    }
+  }
   openModal('modal-edit-cashier');
 }
 
@@ -1917,6 +1974,7 @@ async function submitEditCashierModal() {
   clearErrors(['modal-edit-cashier-name-err', 'modal-edit-cashier-pwd-err']);
   const fullName = document.getElementById('modal-edit-cashier-name').value.trim();
   const password = document.getElementById('modal-edit-cashier-pwd').value;
+  const branchSelect = document.getElementById('modal-edit-cashier-branch');
 
   if (!fullName || fullName.length < 2) {
     showErr('modal-edit-cashier-name-err', 'Full name must be at least 2 characters');
@@ -1926,6 +1984,9 @@ async function submitEditCashierModal() {
 
   const payload = { fullName };
   if (password.trim()) payload.password = password;
+  if (_cashierBranches.length > 1 && branchSelect && branchSelect.value) {
+    payload.branchId = branchSelect.value;
+  }
 
   setLoading('modal-edit-cashier-btn', true);
   const { ok, status, data } = await api('PATCH', `/cashiers/${_editingCashierId}`, payload);

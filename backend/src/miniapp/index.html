@@ -1193,6 +1193,13 @@
     <input id="modal-add-cashier-pwd" type="password" placeholder="Unique password for cashier" />
     <div id="modal-add-cashier-pwd-err" class="field-error"></div>
 
+    <div id="modal-add-cashier-branch-wrap" style="display:none;">
+      <div class="form-gap"></div>
+      <label>Assign to Branch <span class="req">*</span></label>
+      <select id="modal-add-cashier-branch"></select>
+      <div id="modal-add-cashier-branch-err" class="field-error"></div>
+    </div>
+
     <div class="modal-btn-row">
       <button class="btn ghost" onclick="closeModal('modal-add-cashier')">Cancel</button>
       <button class="btn" id="modal-add-cashier-btn" onclick="submitAddCashierModal()" style="background: #30d158; color: #000;">Create Cashier</button>
@@ -1214,6 +1221,12 @@
     <label>New Password (leave blank to keep current)</label>
     <input id="modal-edit-cashier-pwd" type="password" placeholder="Enter new password" />
     <div id="modal-edit-cashier-pwd-err" class="field-error"></div>
+
+    <div id="modal-edit-cashier-branch-wrap" style="display:none;">
+      <div class="form-gap"></div>
+      <label>Assigned Branch</label>
+      <select id="modal-edit-cashier-branch"></select>
+    </div>
 
     <div class="modal-btn-row">
       <button class="btn ghost" onclick="closeModal('modal-edit-cashier')">Cancel</button>
@@ -1468,7 +1481,7 @@
 <div id="toast"></div>
 
 <script src="vendor/jsQR.js?v=1" defer></script>
-<script src="app.js?v=11"></script>
+<script src="app.js?v=12"></script>
 <script src="scanner.js?v=9"></script>
 </body>
 </html>
