@@ -18,6 +18,7 @@ export interface TelegramUserContext {
   branchId: string | null;
   branchName: string | null;
   telegramId: bigint;
+  singleProvider?: string;
 }
 
 /**
@@ -36,6 +37,10 @@ export async function getRegisteredUser(fromId: number | bigint | undefined): Pr
               where: { archivedAt: null },
               orderBy: { createdAt: 'asc' },
               take: 1,
+            },
+            bankSettlementAccounts: {
+              where: { isActive: true },
+              select: { bankName: true },
             },
           },
         },
@@ -62,6 +67,13 @@ export async function getRegisteredUser(fromId: number | bigint | undefined): Pr
     const effectiveRole = user.role === 'USER' ? 'OWNER' : user.role;
     const isAdmin = effectiveRole === 'OWNER' || effectiveRole === 'MANAGER';
 
+    const activeBanks = new Set(
+      (user.organization?.bankSettlementAccounts ?? [])
+        .map((a: any) => String(a.bankName || '').trim().toUpperCase())
+        .filter(Boolean)
+    );
+    const singleProvider = activeBanks.size === 1 ? Array.from(activeBanks)[0] : undefined;
+
     return {
       userId: user.id,
       fullName: user.fullName,
@@ -73,6 +85,7 @@ export async function getRegisteredUser(fromId: number | bigint | undefined): Pr
       branchId: branchId ?? null,
       branchName,
       telegramId: user.telegramId!,
+      singleProvider,
     };
   } catch {
     return null;

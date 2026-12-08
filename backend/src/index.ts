@@ -13,6 +13,7 @@ import cashiersRoutes from './routes/cashiers.routes';
 import { billingRouter, adminBillingRouter } from './routes/billing.routes';
 import { warmOcrWorkers, warmOcr } from './services/receiptParser.service';
 import { warmPdf } from './services/verifyCBE';
+import { warmPayProofConnection } from './services/payproof.service';
 import { startBot, stopBot, getTelegramWebhookMiddleware, TELEGRAM_WEBHOOK_PATH } from './telegram/bot';
 import { startQuotaScheduler, stopQuotaScheduler } from './services/quota.service';
 import { startPaymentRetryScheduler } from './services/paymentVerification.service';
@@ -109,10 +110,11 @@ server = app.listen(port, () => {
     console.warn(`Could not bind unix socket: ${err.message}`);
   }
 
-  // Pre-warm Tesseract workers in background so first image request doesn't wait
+  // Pre-warm Tesseract workers, PDF engine, and PayProof keep-alive connection in background
   warmOcrWorkers();
   warmOcr();
   warmPdf();
+  warmPayProofConnection();
   // Start Telegram bot (long-polling) alongside Express
   startBot();
   startQuotaScheduler();

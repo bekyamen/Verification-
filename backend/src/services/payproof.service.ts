@@ -116,7 +116,7 @@ export interface RegisteredAccountItem {
 
 export interface VerifyPayProofOptions {
   expectedAmount?: number;
-  registeredAccounts?: RegisteredAccountItem[];
+  registeredAccounts?: RegisteredAccountItem[] | Promise<RegisteredAccountItem[]>;
   allowedProviders?: PayProofProvider[];
   expectedProvider?: PayProofProvider;
   maxAgeHours?: number;
@@ -125,6 +125,28 @@ export interface VerifyPayProofOptions {
   qrPayload?: string;
   skipResize?: boolean;
   onProgress?: (stage: string) => void;
+}
+
+/**
+ * Pre-warm TCP + TLS socket in payproofAgent so receipt uploads avoid ~1.5s cold handshake latency.
+ */
+export function warmPayProofConnection(): void {
+  const secretKey = process.env.PAYPROOF_API_KEY?.trim() || process.env.PAYPROOF_SECRET_KEY?.trim();
+  if (!secretKey) return;
+
+  const ping = () => {
+    axios
+      .head(`${getBaseUrl()}/`, {
+        httpsAgent: payproofAgent,
+        timeout: 3000,
+        validateStatus: () => true,
+      })
+      .catch(() => undefined);
+  };
+
+  ping();
+  const timer = setInterval(ping, 50_000);
+  timer.unref();
 }
 
 const DEFAULT_BASE_URL = 'https://verifyitet.duckdns.org';
@@ -928,10 +950,14 @@ export async function verifyReceiptWithPayProof(
       activeRequestId = polled.requestId || uploadReqId;
     }
 
-    // Step 3: Validate and parse PayProof data
+    // Step 3: Resolve any concurrent account lookup and validate/parse PayProof data
+    const resolvedAccounts = options?.registeredAccounts
+      ? await options.registeredAccounts
+      : undefined;
+
     const result = validateAndParsePayProofData(data, {
       expectedAmount: options?.expectedAmount,
-      registeredAccounts: options?.registeredAccounts,
+      registeredAccounts: resolvedAccounts,
       allowedProviders: options?.allowedProviders,
       expectedProvider: options?.expectedProvider,
       maxAgeHours: options?.maxAgeHours,

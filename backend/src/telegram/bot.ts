@@ -97,6 +97,18 @@ function escMd(text: string | null | undefined): string {
   return String(text).replace(/[_*[\]()~`>#+\-=|{}.!]/g, '\\$&');
 }
 
+function extractProviderFromCaption(caption?: string | null): string | undefined {
+  if (!caption) return undefined;
+  const upper = caption.toUpperCase();
+  if (/\bCBE[\s_-]*BIRR\b|CBEBIRR/.test(upper)) return 'CBE_BIRR';
+  if (/\bTELEBIRR\b/.test(upper)) return 'TELEBIRR';
+  if (/\bAWASH\b/.test(upper)) return 'AWASH';
+  if (/\bDASHEN\b/.test(upper)) return 'DASHEN';
+  if (/\bBOA\b|ABYSSINIA/.test(upper)) return 'BOA';
+  if (/\bCBE\b/.test(upper)) return 'CBE';
+  return undefined;
+}
+
 const SUPPORTED_PROVIDERS = [
   'CBE', 'TELEBIRR', 'DASHEN', 'AWASH', 'BOA',
   'ZEMEN', 'CBE_BIRR', 'MPESA', 'SIINQEE',
@@ -859,6 +871,8 @@ export function createBot(): Bot {
 
     let replyText: string;
     try {
+      const captionProvider = extractProviderFromCaption(ctx.message.caption);
+      const providerHint = !captionProvider ? userCtx.singleProvider : undefined;
       const { buffer, mime } = await downloadTelegramFile(bot, targetPhoto.file_id);
       const outcome = await runImageVerification({
         buffer,
@@ -867,6 +881,8 @@ export function createBot(): Bot {
         cashierId: userCtx.userId,
         organizationId: userCtx.organizationId,
         telegramUserId: userCtx.telegramId,
+        provider: captionProvider,
+        providerHint,
       });
       logger.info(`[telegram] photo result: ${formatStatusLine(outcome.result)}`);
       replyText = formatVerificationResult({ httpStatus: outcome.status, result: outcome.result });
@@ -924,6 +940,8 @@ export function createBot(): Bot {
 
     let replyText: string;
     try {
+      const captionProvider = extractProviderFromCaption(ctx.message.caption);
+      const providerHint = !captionProvider ? userCtx.singleProvider : undefined;
       const { buffer, mime } = await downloadTelegramFile(bot, doc.file_id);
       const outcome = await runImageVerification({
         buffer,
@@ -932,6 +950,8 @@ export function createBot(): Bot {
         cashierId: userCtx.userId,
         organizationId: userCtx.organizationId,
         telegramUserId: userCtx.telegramId,
+        provider: captionProvider,
+        providerHint,
       });
       logger.info(`[telegram] document result: ${formatStatusLine(outcome.result)}`);
       replyText = formatVerificationResult({ httpStatus: outcome.status, result: outcome.result });
@@ -1045,6 +1065,7 @@ export function createBot(): Bot {
             accountsCache.delete(`branch:${userCtx.branchId}`);
           }
           accountsCache.delete(`org:${userCtx.organizationId}`);
+          clearUserContextCache(fromId);
           logger.info(`[telegram] registered account provider=${provider} account=${accountNumber} org=${userCtx.organizationId}`);
 
           await ctx.reply(

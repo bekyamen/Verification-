@@ -52,6 +52,7 @@ export interface ImageVerificationOptions {
   skipQuota?: boolean;
   expectedAmount?: number;
   provider?: string;
+  providerHint?: string;
   onProgress?: (stage: 'reading' | 'checking_bank') => void;
 }
 
@@ -84,47 +85,73 @@ async function handlePayProofVerification(
 ): Promise<VerificationOutcome | null> {
   if (!process.env.PAYPROOF_SECRET_KEY && !process.env.PAYPROOF_API_KEY) return null;
   try {
-    let registeredAccounts: Array<{ accountNumber: string; accountHolderName: string; bankName?: string }> = [];
     const allowedSet = new Set<string>(allowedProviders);
-    let resolvedOrgId = organizationId;
-    let accountsLoaded = false;
-    if (resolvedOrgId) {
-      try {
-        const orgAccounts = await prisma.bankSettlementAccount.findMany({
-          where: { organizationId: resolvedOrgId, isActive: true },
-          select: { accountNumber: true, accountHolderName: true, bankName: true },
-        });
-        registeredAccounts = orgAccounts.filter((a) => allowedSet.has(String(a.bankName).toUpperCase()));
-        accountsLoaded = true;
-      } catch {
-        // Fallback to branch lookup below if bankSettlementAccount query fails
+
+    // Load registered settlement accounts + org name CONCURRENTLY with PayProof upload/poll
+    // so image upload starts at t=0ms without waiting on Postgres round-trips.
+    const accountContextPromise: Promise<{
+      resolvedOrgId?: string;
+      ownerName?: string;
+      registeredAccounts: Array<{ accountNumber: string; accountHolderName: string; bankName?: string }>;
+    }> = (async () => {
+      let resolvedOrgId = organizationId;
+      let ownerName: string | undefined;
+      let registeredAccounts: Array<{ accountNumber: string; accountHolderName: string; bankName?: string }> = [];
+      let accountsLoaded = false;
+
+      if (resolvedOrgId) {
+        try {
+          const [orgAccounts, orgRow] = await Promise.all([
+            prisma.bankSettlementAccount.findMany({
+              where: { organizationId: resolvedOrgId, isActive: true },
+              select: { accountNumber: true, accountHolderName: true, bankName: true },
+            }),
+            typeof (prisma as any).organization?.findUnique === 'function'
+              ? (prisma as any).organization
+                  .findUnique({ where: { id: resolvedOrgId }, select: { name: true } })
+                  .catch(() => null)
+              : Promise.resolve(null),
+          ]);
+          registeredAccounts = orgAccounts.filter((a) => allowedSet.has(String(a.bankName).toUpperCase()));
+          ownerName = orgRow?.name || ownerName;
+          accountsLoaded = true;
+        } catch {
+          // Fallback to branch lookup below if bankSettlementAccount query fails
+        }
       }
-    }
-    if (!accountsLoaded && branchId) {
-      try {
-        const branch = await prisma.branch.findUnique({
-          where: { id: branchId },
-          include: {
-            organization: {
-              include: {
-                bankSettlementAccounts: {
-                  where: { isActive: true },
+
+      if (!accountsLoaded && branchId) {
+        try {
+          const branch = await prisma.branch.findUnique({
+            where: { id: branchId },
+            select: {
+              organizationId: true,
+              organization: {
+                select: {
+                  name: true,
+                  bankSettlementAccounts: {
+                    where: { isActive: true },
+                    select: { accountNumber: true, accountHolderName: true, bankName: true },
+                  },
                 },
               },
             },
-          },
-        });
-        resolvedOrgId = branch?.organizationId ?? resolvedOrgId;
-        const branchAccounts = branch?.organization?.bankSettlementAccounts ?? [];
-        registeredAccounts = branchAccounts.filter((a: any) => allowedSet.has(String(a.bankName).toUpperCase()));
-      } catch {
-        // Continue if DB accounts query fails
+          });
+          resolvedOrgId = branch?.organizationId ?? resolvedOrgId;
+          ownerName = branch?.organization?.name || ownerName;
+          const branchAccounts = branch?.organization?.bankSettlementAccounts ?? [];
+          registeredAccounts = branchAccounts.filter((a: any) => allowedSet.has(String(a.bankName).toUpperCase()));
+        } catch {
+          // Continue if DB accounts query fails
+        }
       }
-    }
+
+      return { resolvedOrgId, ownerName, registeredAccounts };
+    })();
 
     const ppOutcome = await verifyReceiptWithPayProof(buffer, 'receipt.jpg', mimetype, {
       expectedAmount,
-      registeredAccounts,
+      registeredAccounts: accountContextPromise.then((ctx) => ctx.registeredAccounts),
       allowedProviders,
       expectedProvider: allowedProviders.length === 1 ? allowedProviders[0] : undefined,
       qrPayload,
@@ -133,6 +160,8 @@ async function handlePayProofVerification(
     const resolvedProvider: PayProofProvider = ppOutcome.provider || allowedProviders[0] || 'TELEBIRR';
 
     if (ppOutcome.status === 'VERIFIED') {
+      const accountCtx = await accountContextPromise;
+      let resolvedOrgId = accountCtx.resolvedOrgId ?? organizationId;
       let savedRecord: any = null;
       if ((branchId || resolvedOrgId) && ppOutcome.reference) {
         try {
@@ -148,7 +177,7 @@ async function handlePayProofVerification(
           }
           const dupOrgId = resolvedOrgId;
 
-          // Check if already verified across the organization
+          // Lightweight duplicate check across the organization (no 4-table nested join)
           const dup = await prisma.verificationRecord.findFirst({
             where: {
               provider: resolvedProvider,
@@ -158,25 +187,21 @@ async function handlePayProofVerification(
                 ? { OR: [{ organizationId: dupOrgId }, { branch: { organizationId: dupOrgId } }] }
                 : {}),
             },
-            include: {
-              branch: {
-                include: {
-                  organization: {
-                    include: {
-                      bankSettlementAccounts: true,
-                    },
-                  },
-                },
-              },
+            select: {
+              id: true,
+              amount: true,
+              verifiedAt: true,
+              createdAt: true,
+              receivingAccount: true,
             },
           });
 
-            if (dup) {
+          if (dup) {
             logger.warn(`[image-verify] Duplicate ${resolvedProvider} receipt detected for ${ppOutcome.reference} in organization ${dupOrgId}`);
             if (branchId) {
-              try {
-                const today = new Date(new Date().setHours(0, 0, 0, 0));
-                await prisma.dailyReport.upsert({
+              const today = new Date(new Date().setHours(0, 0, 0, 0));
+              void prisma.dailyReport
+                .upsert({
                   where: { branchId_reportDate: { branchId, reportDate: today } },
                   create: {
                     branchId,
@@ -191,14 +216,18 @@ async function handlePayProofVerification(
                   update: {
                     duplicatesBlocked: { increment: 1 },
                   },
-                });
-              } catch (_) {}
+                })
+                .catch(() => {});
             }
 
-            const matchedAccount = dup.branch?.organization?.bankSettlementAccounts?.find(
-              (a: any) => a.accountNumber === dup.receivingAccount || a.bankName === resolvedProvider
+            const matchedAccount = accountCtx.registeredAccounts.find(
+              (a) => a.accountNumber === dup.receivingAccount || String(a.bankName || '').toUpperCase() === resolvedProvider
             );
-            const ownerName = dup.branch?.organization?.name || matchedAccount?.accountHolderName || 'Beki Plc';
+            const ownerName =
+              accountCtx.ownerName ||
+              (dup as any).branch?.organization?.name ||
+              matchedAccount?.accountHolderName ||
+              'Beki Plc';
             const receiverParty =
               ppOutcome.receiverName ||
               (ppOutcome.raw as any)?.to_name ||
@@ -796,12 +825,14 @@ async function verifyBoaImageLocally(params: {
 async function runImageVerificationInner(
   opts: ImageVerificationOptions
 ): Promise<VerificationOutcome> {
-  const { buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, provider: explicitProvider, onProgress } = opts;
+  const { buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress } = opts;
+  const explicitProvider = opts.provider ? opts.provider.trim().toUpperCase() : undefined;
+  const hintedProvider = !explicitProvider && opts.providerHint ? opts.providerHint.trim().toUpperCase() : undefined;
   const t0 = Date.now();
   try { onProgress?.('reading'); } catch {}
 
-  // ── Auto-Detect Provider If Not Explicitly Provided ─────────────────────────
-  let effectiveProvider = explicitProvider;
+  // ── Skip Detection When Bank Is Already Known (Explicit or Org Hint) ──────
+  let effectiveProvider = explicitProvider || hintedProvider;
   let detectedQrPayload: string | undefined;
   if (!effectiveProvider) {
     const detected = await quickDetectProviderWithQr(buffer, mimetype);
@@ -810,6 +841,10 @@ async function runImageVerificationInner(
       effectiveProvider = detected.provider;
       logger.info(`[image-verify] Quick-detected provider: ${effectiveProvider} in ${Date.now() - t0}ms`);
     }
+  } else {
+    logger.info(
+      `[image-verify] Provider known (${explicitProvider ? 'explicit' : 'hint'}: ${effectiveProvider}) — skipped detection`
+    );
   }
 
   const hasPP = Boolean(process.env.PAYPROOF_SECRET_KEY || process.env.PAYPROOF_API_KEY);

@@ -309,5 +309,115 @@ describe('Telebirr OCR & Image Processing Pipeline', () => {
         else process.env.TELEBIRR_DIRECT_ENABLED = prevDirect;
       }
     });
+
+    it('skips quick detection and goes straight to PayProof when provider or providerHint is known, and handles duplicates without deep joins', async () => {
+      const prevKey = process.env.PAYPROOF_SECRET_KEY;
+      process.env.PAYPROOF_SECRET_KEY = 'sk_live_test_dummy_key';
+
+      // Neutral white image with NO green pixels and NO QR code — proves detection was skipped
+      const neutralImg = await sharp({
+        create: { width: 320, height: 320, channels: 3, background: { r: 255, g: 255, b: 255 } },
+      })
+        .jpeg()
+        .toBuffer();
+
+      const origAccFindMany = prisma.bankSettlementAccount.findMany;
+      const origOrgFindUnique = (prisma as any).organization?.findUnique;
+      const origRecordFindFirst = prisma.verificationRecord.findFirst;
+      const origDailyReportUpsert = prisma.dailyReport.upsert;
+      const origPost = axios.post;
+
+      const events: string[] = [];
+      let findFirstArgs: any = null;
+      let dailyUpsertCalled = false;
+
+      (prisma.bankSettlementAccount as any).findMany = async () => {
+        events.push('db_accounts_start');
+        await new Promise((r) => setTimeout(r, 40));
+        events.push('db_accounts_done');
+        return [
+          {
+            bankName: 'TELEBIRR',
+            accountNumber: '0940395625',
+            accountHolderName: 'BEREKET TEREFE',
+          },
+        ];
+      };
+      if ((prisma as any).organization) {
+        (prisma as any).organization.findUnique = async () => ({ name: 'Beki Plc' });
+      }
+      (prisma.verificationRecord as any).findFirst = async (args: any) => {
+        findFirstArgs = args;
+        return {
+          id: 'dup-1',
+          amount: 6,
+          verifiedAt: new Date('2026-12-08T09:10:00Z'),
+          createdAt: new Date('2026-12-08T09:10:00Z'),
+          receivingAccount: '2519****5625',
+        };
+      };
+      (prisma.dailyReport as any).upsert = async () => {
+        dailyUpsertCalled = true;
+        return {};
+      };
+      (axios as any).post = async () => {
+        events.push('payproof_upload');
+        return {
+          status: 201,
+          headers: {},
+          data: {
+            id: 294,
+            status: 'FAILED',
+            bank_name: 'TELEBIRR',
+            reference_number: 'DKC72WKDPF',
+            amount: 6,
+            step1_link_verified: true,
+            transaction_date: '2026-12-08T09:00:00Z',
+            pdf_link_data: {
+              reference_number: 'DKC72WKDPF',
+              settled_amount: 6,
+              credited_party_account_no: '2519****5625',
+              to_name: 'BEREKET TEREFE',
+            },
+          },
+        };
+      };
+
+      try {
+        const outcome = await runImageVerification({
+          buffer: neutralImg,
+          mimetype: 'image/jpeg',
+          branchId: 'br-1',
+          cashierId: 'user-1',
+          organizationId: 'org-1',
+          providerHint: 'TELEBIRR',
+          skipQuota: true,
+        });
+
+        assert.strictEqual(outcome.status, 409);
+        assert.strictEqual(outcome.result.status, 'FLAGGED_DUPLICATE');
+        assert.strictEqual(outcome.result.txnReference, 'DKC72WKDPF');
+        // Upload started concurrently without waiting for db_accounts_done
+        const uploadIdx = events.indexOf('payproof_upload');
+        const dbDoneIdx = events.indexOf('db_accounts_done');
+        assert(uploadIdx !== -1 && dbDoneIdx !== -1 && uploadIdx < dbDoneIdx);
+        // Lightweight duplicate query uses select (never 4-table nested include)
+        assert.ok(findFirstArgs?.select);
+        assert.strictEqual(findFirstArgs?.include, undefined);
+        // Daily report duplicate counter triggered
+        await new Promise((r) => setTimeout(r, 10));
+        assert.strictEqual(dailyUpsertCalled, true);
+      } finally {
+        (prisma.bankSettlementAccount as any).findMany = origAccFindMany;
+        if ((prisma as any).organization) {
+          (prisma as any).organization.findUnique = origOrgFindUnique;
+        }
+        (prisma.verificationRecord as any).findFirst = origRecordFindFirst;
+        (prisma.dailyReport as any).upsert = origDailyReportUpsert;
+        (axios as any).post = origPost;
+        if (prevKey === undefined) delete process.env.PAYPROOF_SECRET_KEY;
+        else process.env.PAYPROOF_SECRET_KEY = prevKey;
+      }
+    });
   });
 });

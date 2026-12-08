@@ -105,7 +105,8 @@ export const verifyImagePayload = async (req: AuthenticatedRequest, res: Respons
     if (req.body.expectedAmount) {
       expectedAmount = parseFloat(req.body.expectedAmount);
     }
-    const provider = req.body.provider ? String(req.body.provider).trim().toUpperCase() : undefined;
+    const rawProvider = req.body.provider || req.query.provider;
+    const provider = rawProvider ? String(rawProvider).trim().toUpperCase() : undefined;
 
     if (wantsStream) {
       res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
@@ -620,16 +621,12 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
     const resolvedProvider: PayProofProvider = outcome.provider || allowedProviders[0] || 'TELEBIRR';
 
     // Check for existing verified record across organization before accepting
-    let organizationId: string | undefined = undefined;
-    if (context?.branchId) {
-      try {
-        const b = await prisma.branch.findUnique({
-          where: { id: context.branchId },
-          select: { organizationId: true },
-        });
-        organizationId = b?.organizationId;
-      } catch (_) {}
-    }
+    const organizationId: string | undefined =
+      resolvedOrgId ||
+      (context?.branchId
+        ? await getOrganizationIdForBranch(context.branchId).catch(() => null)
+        : null) ||
+      undefined;
 
     if (outcome.status === 'VERIFIED' && outcome.reference) {
       try {
@@ -638,27 +635,25 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
             provider: resolvedProvider,
             txnReference: outcome.reference,
             status: 'VERIFIED',
-            ...(organizationId ? { branch: { organizationId } } : {}),
+            ...(organizationId
+              ? { OR: [{ organizationId }, { branch: { organizationId } }] }
+              : {}),
           },
-          include: {
-            branch: {
-              include: {
-                organization: {
-                  include: {
-                    bankSettlementAccounts: true,
-                  },
-                },
-              },
-            },
+          select: {
+            id: true,
+            amount: true,
+            verifiedAt: true,
+            createdAt: true,
+            receivingAccount: true,
           },
         });
 
         if (dup) {
           logger.warn(`[PayProof] Duplicate ${resolvedProvider} receipt detected: ${outcome.reference}`);
           if (context?.branchId) {
-            try {
-              const today = new Date(new Date().setHours(0, 0, 0, 0));
-              await prisma.dailyReport.upsert({
+            const today = new Date(new Date().setHours(0, 0, 0, 0));
+            void prisma.dailyReport
+              .upsert({
                 where: { branchId_reportDate: { branchId: context.branchId, reportDate: today } },
                 create: {
                   branchId: context.branchId,
@@ -673,14 +668,14 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
                 update: {
                   duplicatesBlocked: { increment: 1 },
                 },
-              });
-            } catch (_) {}
+              })
+              .catch(() => {});
           }
 
-          const matchedAccount = dup.branch?.organization?.bankSettlementAccounts?.find(
+          const matchedAccount = registeredAccounts.find(
             (a: any) => a.accountNumber === dup.receivingAccount || a.bankName === resolvedProvider
           );
-          const ownerName = dup.branch?.organization?.name || matchedAccount?.accountHolderName || 'Beki Plc';
+          const ownerName = matchedAccount?.accountHolderName || 'Beki Plc';
           const receiverParty =
             outcome.receiverName ||
             (outcome.raw as any)?.to_name ||
