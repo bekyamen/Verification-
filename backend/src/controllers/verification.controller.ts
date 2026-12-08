@@ -107,6 +107,7 @@ export const verifyImagePayload = async (req: AuthenticatedRequest, res: Respons
     }
     const rawProvider = req.body.provider || req.query.provider;
     const provider = rawProvider ? String(rawProvider).trim().toUpperCase() : undefined;
+    const qrPayload = req.body.qrPayload ? String(req.body.qrPayload).trim() : undefined;
 
     if (wantsStream) {
       res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
@@ -127,6 +128,7 @@ export const verifyImagePayload = async (req: AuthenticatedRequest, res: Respons
       idempotencyKey: getIdempotencyKey(req),
       expectedAmount,
       provider,
+      qrPayload,
       onProgress: wantsStream ? (stage) => sendStreamEvent({ stage }) : undefined,
     });
 
@@ -558,6 +560,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
       reservationId = reservation.reservationId;
     }
 
+    const qrPayload = req.body.qrPayload ? String(req.body.qrPayload).trim() : undefined;
     let outcome: Awaited<ReturnType<typeof verifyReceiptWithPayProof>>;
     try {
       outcome = await verifyReceiptWithPayProof(
@@ -569,6 +572,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
           registeredAccounts,
           allowedProviders,
           expectedProvider: allowedProviders.length === 1 ? allowedProviders[0] : undefined,
+          qrPayload,
           onProgress: wantsStream ? (stage) => sendStreamEvent({ stage }) : undefined,
         }
       );

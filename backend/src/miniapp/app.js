@@ -1270,9 +1270,11 @@ function triggerQuickUpload() {
 }
 
 let _stagedClientProvider = null;
+let _stagedClientQrPayload = null;
 
 function classifyClientQrPayload(raw) {
   const trimmed = String(raw || '').trim();
+  _stagedClientQrPayload = trimmed || null;
   if (/awashpay\.awashbank\.com|awashbank/i.test(trimmed)) {
     _stagedClientProvider = 'AWASH';
     return 'Awash Bank QR detected — link will be verified directly.';
@@ -1375,6 +1377,7 @@ function clearStagedGalleryFile() {
   if (_stagedVerifying) return;
   _qrScanToken += 1;
   _stagedClientProvider = null;
+  _stagedClientQrPayload = null;
   if (_stagedGalleryUrl) {
     URL.revokeObjectURL(_stagedGalleryUrl);
     _stagedGalleryUrl = null;
@@ -1474,6 +1477,9 @@ async function verifyStagedGalleryFile() {
   fd.append('receipt', payloadBlob, isPdf ? (file.name || 'receipt.pdf') : 'receipt.jpg');
   if (_stagedClientProvider) {
     fd.append('provider', _stagedClientProvider);
+  }
+  if (_stagedClientQrPayload) {
+    fd.append('qrPayload', _stagedClientQrPayload);
   }
 
   const { ok, status, data } = await api('POST', '/verify/image', fd, true);

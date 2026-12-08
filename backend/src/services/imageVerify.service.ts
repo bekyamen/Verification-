@@ -14,7 +14,13 @@
  *  - Single [perf] timing log line
  */
 
-import { parseFileBuffer, extractTelebirrReference, looksLikeTelebirrText } from './receiptParser.service';
+import crypto from 'crypto';
+import {
+  parseFileBuffer,
+  extractTelebirrCropReference,
+  extractTelebirrReference,
+  looksLikeTelebirrText,
+} from './receiptParser.service';
 import { decodeReceiptQr } from './qrDecoder';
 import { dissectPayload } from './linkDissector';
 import { parseReceiptLink } from './receiptLink';
@@ -53,6 +59,7 @@ export interface ImageVerificationOptions {
   expectedAmount?: number;
   provider?: string;
   providerHint?: string;
+  qrPayload?: string;
   onProgress?: (stage: 'reading' | 'checking_bank') => void;
 }
 
@@ -61,11 +68,182 @@ export interface VerificationOutcome {
   result: any;
 }
 
+interface ImageDupEntry {
+  provider: PayProofProvider;
+  txnReference: string;
+  amount: number;
+  verifiedAt?: string;
+  recordId?: string;
+  ownerName: string;
+  receiverParty: string;
+  transactionDate?: string;
+  createdAtMs: number;
+}
+
+const IMAGE_DUP_TTL_MS = 24 * 60 * 60 * 1000;
+const IMAGE_DUP_MAX_ENTRIES = 500;
+const imageDupCache = new Map<string, ImageDupEntry>();
+
+export function clearImageDupCache(): void {
+  imageDupCache.clear();
+}
+
+function getImageHashKey(buffer: Buffer, scopeOrgId?: string | null, providerScope?: string): string | null {
+  if (!scopeOrgId || !buffer || buffer.length === 0) return null;
+  const prov = (providerScope || 'AUTO').trim().toUpperCase();
+  const hash = crypto.createHash('sha256').update(buffer).digest('hex');
+  return `${scopeOrgId}:${prov}:${hash}`;
+}
+
+function getCachedImageDuplicate(buffer: Buffer, scopeOrgId?: string | null, providerScope?: string): ImageDupEntry | null {
+  const key = getImageHashKey(buffer, scopeOrgId, providerScope);
+  if (!key) return null;
+  const entry = imageDupCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.createdAtMs > IMAGE_DUP_TTL_MS) {
+    imageDupCache.delete(key);
+    return null;
+  }
+  return entry;
+}
+
+function cacheVerifiedImageHash(
+  buffer: Buffer,
+  scopeOrgId: string | null | undefined,
+  providerScope: string,
+  hadExplicitOrHintProvider: boolean,
+  entry: Omit<ImageDupEntry, 'createdAtMs'>
+): void {
+  const keys = [getImageHashKey(buffer, scopeOrgId, providerScope)];
+  if (!hadExplicitOrHintProvider) {
+    keys.push(getImageHashKey(buffer, scopeOrgId, 'AUTO'));
+  }
+  for (const key of keys) {
+    if (!key) continue;
+    if (imageDupCache.size >= IMAGE_DUP_MAX_ENTRIES) {
+      const oldestKey = imageDupCache.keys().next().value;
+      if (oldestKey) imageDupCache.delete(oldestKey);
+    }
+    imageDupCache.set(key, { ...entry, createdAtMs: Date.now() });
+  }
+}
+
 function defaultPayProofReceiverLabel(provider: PayProofProvider): string {
   if (provider === 'AWASH') return 'Awash Account';
   if (provider === 'DASHEN') return 'Dashen Account';
   if (provider === 'CBE_BIRR') return 'CBE Birr Account';
   return 'SADA';
+}
+
+async function findVerifiedDuplicateFast(params: {
+  provider: PayProofProvider;
+  txnReference: string;
+  organizationId?: string;
+  branchId?: string | null;
+  ownerNameHint?: string;
+  registeredAccounts?: Array<{ accountNumber: string; accountHolderName: string; bankName?: string }>;
+  receiverNameOverride?: string;
+  transactionDateOverride?: Date;
+  skipCreditDeduction?: boolean;
+}): Promise<VerificationOutcome | null> {
+  const { provider, txnReference, organizationId, branchId } = params;
+  if (!txnReference || (!organizationId && !branchId)) return null;
+
+  try {
+    let dupOrgId = organizationId;
+    if (!dupOrgId && branchId) {
+      const branch = await prisma.branch.findUnique({
+        where: { id: branchId },
+        select: { organizationId: true },
+      });
+      dupOrgId = branch?.organizationId;
+    }
+
+    const dup = await prisma.verificationRecord.findFirst({
+      where: {
+        provider,
+        txnReference,
+        status: 'VERIFIED',
+        ...(dupOrgId
+          ? { OR: [{ organizationId: dupOrgId }, { branch: { organizationId: dupOrgId } }] }
+          : {}),
+      },
+      select: {
+        id: true,
+        amount: true,
+        verifiedAt: true,
+        createdAt: true,
+        receivingAccount: true,
+      },
+    });
+
+    if (!dup) return null;
+
+    logger.warn(`[image-verify] Duplicate ${provider} receipt detected for ${txnReference} in organization ${dupOrgId}`);
+    if (branchId) {
+      const today = new Date(new Date().setHours(0, 0, 0, 0));
+      void prisma.dailyReport
+        .upsert({
+          where: { branchId_reportDate: { branchId, reportDate: today } },
+          create: {
+            branchId,
+            reportDate: today,
+            totalRevenue: 0,
+            telebirrTotal: 0,
+            cbeTotal: 0,
+            cashTotal: 0,
+            totalTransactions: 0,
+            duplicatesBlocked: 1,
+          },
+          update: {
+            duplicatesBlocked: { increment: 1 },
+          },
+        })
+        .catch(() => {});
+    }
+
+    const matchedAccount = (params.registeredAccounts ?? []).find(
+      (a) => a.accountNumber === dup.receivingAccount || String(a.bankName || '').toUpperCase() === provider
+    );
+    const ownerName =
+      params.ownerNameHint ||
+      (dup as any).branch?.organization?.name ||
+      matchedAccount?.accountHolderName ||
+      'Beki Plc';
+    const receiverParty =
+      params.receiverNameOverride ||
+      matchedAccount?.accountHolderName ||
+      defaultPayProofReceiverLabel(provider);
+
+    const dupMessage = buildDuplicateMessage({
+      ownerName,
+      isoDate: dup.verifiedAt || dup.createdAt,
+      amount: Number(dup.amount),
+      receiverParty,
+      transactionDate: params.transactionDateOverride || dup.verifiedAt || dup.createdAt,
+      verifiedAt: dup.verifiedAt || dup.createdAt,
+    });
+
+    return {
+      status: 409,
+      result: {
+        status: 'FLAGGED_DUPLICATE',
+        provider,
+        txnReference,
+        amount: Number(dup.amount),
+        settledAmount: Number(dup.amount),
+        verifiedAt: dup.verifiedAt?.toISOString(),
+        recordId: dup.id,
+        ownerName,
+        receiverParty,
+        message: dupMessage,
+        ...(params.skipCreditDeduction ? { skipCreditDeduction: true } : {}),
+      },
+    };
+  } catch (err: any) {
+    logger.warn(`[image-verify] Fast duplicate check error: ${err?.message || 'unknown'}`);
+    return null;
+  }
 }
 
 /**
@@ -81,7 +259,8 @@ async function handlePayProofVerification(
   expectedAmount?: number,
   onProgress?: (stage: 'reading' | 'checking_bank') => void,
   allowedProviders: PayProofProvider[] = ['TELEBIRR'],
-  qrPayload?: string
+  qrPayload?: string,
+  signal?: AbortSignal
 ): Promise<VerificationOutcome | null> {
   if (!process.env.PAYPROOF_SECRET_KEY && !process.env.PAYPROOF_API_KEY) return null;
   try {
@@ -155,6 +334,7 @@ async function handlePayProofVerification(
       allowedProviders,
       expectedProvider: allowedProviders.length === 1 ? allowedProviders[0] : undefined,
       qrPayload,
+      signal,
       onProgress: onProgress ? (stage: string) => onProgress(stage as any) : undefined,
     });
     const resolvedProvider: PayProofProvider = ppOutcome.provider || allowedProviders[0] || 'TELEBIRR';
@@ -177,88 +357,24 @@ async function handlePayProofVerification(
           }
           const dupOrgId = resolvedOrgId;
 
-          // Lightweight duplicate check across the organization (no 4-table nested join)
-          const dup = await prisma.verificationRecord.findFirst({
-            where: {
-              provider: resolvedProvider,
-              txnReference: ppOutcome.reference,
-              status: 'VERIFIED',
-              ...(dupOrgId
-                ? { OR: [{ organizationId: dupOrgId }, { branch: { organizationId: dupOrgId } }] }
-                : {}),
-            },
-            select: {
-              id: true,
-              amount: true,
-              verifiedAt: true,
-              createdAt: true,
-              receivingAccount: true,
-            },
-          });
-
-          if (dup) {
-            logger.warn(`[image-verify] Duplicate ${resolvedProvider} receipt detected for ${ppOutcome.reference} in organization ${dupOrgId}`);
-            if (branchId) {
-              const today = new Date(new Date().setHours(0, 0, 0, 0));
-              void prisma.dailyReport
-                .upsert({
-                  where: { branchId_reportDate: { branchId, reportDate: today } },
-                  create: {
-                    branchId,
-                    reportDate: today,
-                    totalRevenue: 0,
-                    telebirrTotal: 0,
-                    cbeTotal: 0,
-                    cashTotal: 0,
-                    totalTransactions: 0,
-                    duplicatesBlocked: 1,
-                  },
-                  update: {
-                    duplicatesBlocked: { increment: 1 },
-                  },
-                })
-                .catch(() => {});
-            }
-
-            const matchedAccount = accountCtx.registeredAccounts.find(
-              (a) => a.accountNumber === dup.receivingAccount || String(a.bankName || '').toUpperCase() === resolvedProvider
-            );
-            const ownerName =
-              accountCtx.ownerName ||
-              (dup as any).branch?.organization?.name ||
-              matchedAccount?.accountHolderName ||
-              'Beki Plc';
-            const receiverParty =
+          // Lightweight duplicate check across the organization (shared helper)
+          const dupOutcome = await findVerifiedDuplicateFast({
+            provider: resolvedProvider,
+            txnReference: ppOutcome.reference,
+            organizationId: dupOrgId,
+            branchId,
+            ownerNameHint: accountCtx.ownerName,
+            registeredAccounts: accountCtx.registeredAccounts,
+            receiverNameOverride:
               ppOutcome.receiverName ||
               (ppOutcome.raw as any)?.to_name ||
               (ppOutcome.raw as any)?.pdf_link_data?.to_name ||
-              matchedAccount?.accountHolderName ||
-              defaultPayProofReceiverLabel(resolvedProvider);
-
-            const dupMessage = buildDuplicateMessage({
-              ownerName,
-              isoDate: dup.verifiedAt || dup.createdAt,
-              amount: Number(dup.amount),
-              receiverParty,
-              transactionDate: ppOutcome.transactionDate || dup.verifiedAt || dup.createdAt,
-              verifiedAt: dup.verifiedAt || dup.createdAt,
-            });
-
-            return {
-              status: 409,
-              result: {
-                status: 'FLAGGED_DUPLICATE',
-                provider: resolvedProvider,
-                txnReference: ppOutcome.reference,
-                amount: Number(dup.amount),
-                settledAmount: Number(dup.amount),
-                verifiedAt: dup.verifiedAt?.toISOString(),
-                recordId: dup.id,
-                ownerName,
-                receiverParty,
-                message: dupMessage,
-              },
-            };
+              undefined,
+            transactionDateOverride: ppOutcome.transactionDate,
+            skipCreditDeduction: false,
+          });
+          if (dupOutcome) {
+            return dupOutcome;
           }
 
           savedRecord = await prisma.$transaction(async (tx) => {
@@ -576,18 +692,19 @@ export async function quickDetectProviderWithQr(
     } catch {}
   }
 
-  // Run fast Sharp color analysis (~5ms) concurrently with QR decode
-  const qrPromise = decodeReceiptQr(buffer, mimetype).catch(() => null);
+  // Run fast Sharp color analysis (~5ms) FIRST; skip synchronous full-image jsQR
+  // whenever brand color already identifies Telebirr or CBE (prevents ~1.7s CPU block).
   const colorProvider = await detectBrandByColor(buffer, mimetype);
+  if (colorProvider === 'TELEBIRR' || colorProvider === 'CBE') {
+    return { provider: colorProvider };
+  }
 
-  // If color already identifies Telebirr or CBE, give QR a short window to yield qrPayload
-  // while keeping fast-path latency low on non-QR SMS screenshots
-  const qrBudgetMs = colorProvider !== 'UNKNOWN' ? 280 : 450;
+  const qrPromise = decodeReceiptQr(buffer, mimetype).catch(() => null);
   let timer: NodeJS.Timeout | undefined;
   const qr = await Promise.race([
     qrPromise,
     new Promise<null>((r) => {
-      timer = setTimeout(() => r(null), qrBudgetMs);
+      timer = setTimeout(() => r(null), 450);
     }),
   ]).finally(() => {
     if (timer) clearTimeout(timer);
@@ -627,6 +744,7 @@ function shouldChargeImageOutcome(outcome: VerificationOutcome): boolean {
   if (!r) return false;
 
   if (
+    r.skipCreditDeduction === true ||
     r.status === 'FAILED_UPSTREAM' ||
     r.status === 'NEEDS_INPUT' ||
     r.status === 'NEEDS_SUFFIX' ||
@@ -661,35 +779,113 @@ function shouldChargeImageOutcome(outcome: VerificationOutcome): boolean {
 export async function runImageVerification(
   opts: ImageVerificationOptions
 ): Promise<VerificationOutcome> {
+  const scopeOrgId = opts.organizationId || (opts.branchId ? await getOrganizationIdForBranch(opts.branchId).catch(() => null) : null);
+  const hashProviderScope = (opts.provider || opts.providerHint || '').trim().toUpperCase() || undefined;
+
+  // Instant SHA-256 duplicate pre-check (<1ms): returns cached duplicate without PayProof or charging a credit
+  const cachedDup = getCachedImageDuplicate(opts.buffer, scopeOrgId, hashProviderScope);
+  if (cachedDup) {
+    logger.warn(`[image-verify] Instant image-hash duplicate hit for ${cachedDup.txnReference} (0ms, 0 credits)`);
+    if (opts.branchId) {
+      const today = new Date(new Date().setHours(0, 0, 0, 0));
+      void prisma.dailyReport
+        .upsert({
+          where: { branchId_reportDate: { branchId: opts.branchId, reportDate: today } },
+          create: {
+            branchId: opts.branchId,
+            reportDate: today,
+            totalRevenue: 0,
+            telebirrTotal: 0,
+            cbeTotal: 0,
+            cashTotal: 0,
+            totalTransactions: 0,
+            duplicatesBlocked: 1,
+          },
+          update: {
+            duplicatesBlocked: { increment: 1 },
+          },
+        })
+        .catch(() => {});
+    }
+    const baseDate = cachedDup.verifiedAt ? new Date(cachedDup.verifiedAt) : new Date();
+    const txDate = cachedDup.transactionDate ? new Date(cachedDup.transactionDate) : baseDate;
+    return {
+      status: 409,
+      result: {
+        status: 'FLAGGED_DUPLICATE',
+        provider: cachedDup.provider,
+        txnReference: cachedDup.txnReference,
+        amount: cachedDup.amount,
+        settledAmount: cachedDup.amount,
+        verifiedAt: cachedDup.verifiedAt,
+        recordId: cachedDup.recordId,
+        ownerName: cachedDup.ownerName,
+        receiverParty: cachedDup.receiverParty,
+        skipCreditDeduction: true,
+        message: buildDuplicateMessage({
+          ownerName: cachedDup.ownerName,
+          isoDate: baseDate,
+          amount: cachedDup.amount,
+          receiverParty: cachedDup.receiverParty,
+          transactionDate: txDate,
+          verifiedAt: baseDate,
+        }),
+      },
+    };
+  }
+
   let reservationId: string | undefined;
 
-  if (!opts.skipQuota && (opts.organizationId || opts.branchId)) {
-    const orgId = opts.organizationId || (opts.branchId ? await getOrganizationIdForBranch(opts.branchId) : null);
-    if (orgId) {
-      const reservation = await reserveVerificationCredit({
-        organizationId: orgId,
-        userId: opts.cashierId,
-        telegramUserId: opts.telegramUserId ?? null,
-        idempotencyKey: opts.idempotencyKey ?? null,
-      });
-      if (!reservation.allowed) {
-        return {
-          status: 402,
-          result: {
-            status: 'QUOTA_EXCEEDED',
-            code: 'QUOTA_EXCEEDED',
-            message: buildQuotaExceededApiMessage(reservation.balance),
-            balance: reservation.balance,
-            resetAt: reservation.balance.monthlyResetAt,
-          },
-        };
-      }
-      reservationId = reservation.reservationId;
+  if (!opts.skipQuota && scopeOrgId) {
+    const reservation = await reserveVerificationCredit({
+      organizationId: scopeOrgId,
+      userId: opts.cashierId,
+      telegramUserId: opts.telegramUserId ?? null,
+      idempotencyKey: opts.idempotencyKey ?? null,
+    });
+    if (!reservation.allowed) {
+      return {
+        status: 402,
+        result: {
+          status: 'QUOTA_EXCEEDED',
+          code: 'QUOTA_EXCEEDED',
+          message: buildQuotaExceededApiMessage(reservation.balance),
+          balance: reservation.balance,
+          resetAt: reservation.balance.monthlyResetAt,
+        },
+      };
     }
+    reservationId = reservation.reservationId;
   }
 
   try {
     const outcome = await runImageVerificationInner(opts);
+
+    if (
+      scopeOrgId &&
+      (outcome.result?.status === 'VERIFIED' || outcome.result?.status === 'FLAGGED_DUPLICATE') &&
+      (outcome.result?.txnReference || outcome.result?.reference)
+    ) {
+      const r = outcome.result;
+      const resolvedProv = (String(r.provider || 'TELEBIRR').toUpperCase() as PayProofProvider) || 'TELEBIRR';
+      cacheVerifiedImageHash(
+        opts.buffer,
+        scopeOrgId,
+        resolvedProv,
+        Boolean(opts.provider || opts.providerHint),
+        {
+          provider: resolvedProv,
+          txnReference: r.txnReference || r.reference,
+          amount: Number(r.settledAmount ?? r.amount ?? 0),
+          verifiedAt: r.verifiedAt || new Date().toISOString(),
+          recordId: r.recordId ?? r.id,
+          ownerName: r.ownerName || 'Beki Plc',
+          receiverParty: r.receiverParty || r.receiverName || r.to_name || defaultPayProofReceiverLabel(resolvedProv),
+          transactionDate: r.transactionDate,
+        }
+      );
+    }
+
     if (shouldChargeImageOutcome(outcome)) {
       await commitVerificationCredit(reservationId, {
         verificationRecordId: outcome.result?.recordId ?? outcome.result?.id ?? null,
@@ -828,22 +1024,23 @@ async function runImageVerificationInner(
   const { buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress } = opts;
   const explicitProvider = opts.provider ? opts.provider.trim().toUpperCase() : undefined;
   const hintedProvider = !explicitProvider && opts.providerHint ? opts.providerHint.trim().toUpperCase() : undefined;
+  let detectedQrPayload: string | undefined = opts.qrPayload?.trim() || undefined;
+  const qrClassified = detectedQrPayload ? classifyQrProvider(detectedQrPayload) : 'UNKNOWN';
+  let effectiveProvider = explicitProvider || hintedProvider || (qrClassified !== 'UNKNOWN' ? qrClassified : undefined);
   const t0 = Date.now();
   try { onProgress?.('reading'); } catch {}
 
-  // ── Skip Detection When Bank Is Already Known (Explicit or Org Hint) ──────
-  let effectiveProvider = explicitProvider || hintedProvider;
-  let detectedQrPayload: string | undefined;
+  // ── Skip Detection When Bank Is Already Known (Explicit, Hint, or Client QR) ──
   if (!effectiveProvider) {
     const detected = await quickDetectProviderWithQr(buffer, mimetype);
-    detectedQrPayload = detected.qrPayload;
+    detectedQrPayload = detectedQrPayload || detected.qrPayload;
     if (detected.provider !== 'UNKNOWN') {
       effectiveProvider = detected.provider;
       logger.info(`[image-verify] Quick-detected provider: ${effectiveProvider} in ${Date.now() - t0}ms`);
     }
   } else {
     logger.info(
-      `[image-verify] Provider known (${explicitProvider ? 'explicit' : 'hint'}: ${effectiveProvider}) — skipped detection`
+      `[image-verify] Provider known (${explicitProvider ? 'explicit' : hintedProvider ? 'hint' : 'client-qr'}: ${effectiveProvider}) — skipped detection`
     );
   }
 
@@ -1067,9 +1264,12 @@ async function runImageVerificationInner(
     return { status: outcome.status, result: outcome.result };
   }
 
-  // Fast Path: When Telebirr is detected or explicit, try PayProof first.
-  // Only short-circuit when PayProof returns a definitive verdict on a parsed receipt;
-  // if PayProof cannot read the screenshot or errors upstream, fall through to local QR + OCR.
+  // Fast Path for TELEBIRR:
+  // - If direct Ethio Telecom lookup is available: make direct lookup the main path (crop OCR/QR + dup pre-check -> Ethio Telecom)
+  //   with PayProof running concurrently as fallback only if direct fails.
+  // - Otherwise (cloud without direct/proxy): run PayProof in parallel with fast crop-OCR/QR duplicate pre-check
+  //   so repeat scans return in ~0.5-1.2s without waiting for PayProof or charging a credit.
+  // - On TIMEOUT (12s ceiling), fail fast and NEVER fall through to a second PayProof call.
   const isDefinitivePayProofOutcome = (outcome: VerificationOutcome | null): boolean => {
     const st = outcome?.result?.status;
     const code = outcome?.result?.code;
@@ -1083,7 +1283,12 @@ async function runImageVerificationInner(
     ) {
       return true;
     }
-    if (code === 'SUBSCRIPTION_EXPIRED' || code === 'RECEIPT_TOO_OLD' || code === 'RECEIPT_EXPIRED') {
+    if (
+      code === 'SUBSCRIPTION_EXPIRED' ||
+      code === 'RECEIPT_TOO_OLD' ||
+      code === 'RECEIPT_EXPIRED' ||
+      code === 'TIMEOUT'
+    ) {
       return true;
     }
     if (code === 'UNSUPPORTED_BANK' && explicitProvider === 'TELEBIRR') {
@@ -1092,21 +1297,171 @@ async function runImageVerificationInner(
     return false;
   };
 
+  const clientTelebirrRef = (() => {
+    if (!detectedQrPayload) return null;
+    const n = dissectPayload(detectedQrPayload);
+    if (n.provider === 'TELEBIRR' && n.txnReference) return n.txnReference;
+    if (n.provider && n.provider !== 'UNKNOWN' && n.provider !== 'TELEBIRR') return null;
+    return extractTelebirrReference(detectedQrPayload);
+  })();
+
   let ppRawAttempted = false;
   let ppRawFallback: VerificationOutcome | null = null;
-  if (effectiveProvider === 'TELEBIRR' && hasPP) {
-    ppRawAttempted = true;
-    const pp = await handlePayProofVerification(
-      buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress, ['TELEBIRR'], detectedQrPayload
-    );
-    if (pp && isDefinitivePayProofOutcome(pp)) {
-      logger.info(`[perf] path=telebirr-direct-pp status=${pp.result?.status} total=${Date.now() - t0}ms`);
-      return pp;
+  let ppTimedOut = false;
+  const quickRefBox: { value: { txnReference: string | null; amount: number | null; rawText: string } | null } = {
+    value: null,
+  };
+
+  if (effectiveProvider === 'TELEBIRR') {
+    const quickCropPromise: Promise<{ txnReference: string | null; amount: number | null; rawText: string } | null> =
+      clientTelebirrRef
+        ? Promise.resolve({ txnReference: clientTelebirrRef, amount: null, rawText: detectedQrPayload || '' })
+        : extractTelebirrCropReference(buffer, mimetype)
+            .then((res) => {
+              quickRefBox.value = res;
+              return res;
+            })
+            .catch(() => null);
+
+    const dupPrecheckPromise: Promise<VerificationOutcome | null> = quickCropPromise.then(async (q) => {
+      const quickRef = q?.txnReference;
+      if (!quickRef) return null;
+      return findVerifiedDuplicateFast({
+        provider: 'TELEBIRR',
+        txnReference: quickRef,
+        organizationId,
+        branchId,
+        skipCreditDeduction: true,
+      });
+    });
+
+    if (directTelebirrAvailable()) {
+      // Main path: Direct Ethio Telecom portal lookup (~2-4s), PayProof runs concurrently as fallback if hasPP
+      const quickCrop = await quickCropPromise;
+      const dupHit = await dupPrecheckPromise;
+      if (dupHit) {
+        logger.info(`[perf] path=telebirr-dup-precheck ref=${quickCrop?.txnReference} total=${Date.now() - t0}ms`);
+        return dupHit;
+      }
+
+      if (quickCrop?.txnReference) {
+        try { onProgress?.('checking_bank'); } catch {}
+        const directCall = processVerification({
+          branchId,
+          cashierId,
+          organizationId,
+          provider: 'TELEBIRR',
+          txnReference: quickCrop.txnReference,
+          amount: quickCrop.amount || undefined,
+          expectedAmount,
+          rawText: [detectedQrPayload, quickCrop.rawText].filter(Boolean).join('\n') || 'DIRECT_LOOKUP',
+          receiptImageUrl: 'UPLOADED_FILE_PROOF',
+          skipQuota: true,
+        })
+          .then((o: any) => {
+            if (o && o.status !== 502 && o.result?.status !== 'FAILED_UPSTREAM') {
+              recordDirectTelebirrSuccess();
+              return { status: o.status, result: o.result };
+            }
+            recordDirectTelebirrFailure();
+            return null;
+          })
+          .catch(() => {
+            recordDirectTelebirrFailure();
+            return null;
+          });
+
+        const ppAbort = new AbortController();
+        const ppConcurrent = hasPP
+          ? (() => {
+              ppRawAttempted = true;
+              return handlePayProofVerification(
+                buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress, ['TELEBIRR'], detectedQrPayload, ppAbort.signal
+              ).catch(() => null);
+            })()
+          : Promise.resolve(null);
+
+        // Give direct lookup priority; PayProof runs concurrently and stops if direct succeeds
+        const directRes = await directCall;
+        if (directRes) {
+          ppAbort.abort();
+          logger.info(`[perf] path=telebirr-direct-main ref=${quickCrop.txnReference} status=${directRes.result?.status} total=${Date.now() - t0}ms`);
+          return directRes;
+        }
+        const ppFallbackRes = await ppConcurrent;
+        if (ppFallbackRes) {
+          if (ppFallbackRes.result?.code === 'TIMEOUT') ppTimedOut = true;
+          if (isDefinitivePayProofOutcome(ppFallbackRes)) {
+            logger.info(`[perf] path=telebirr-direct-pp-fallback status=${ppFallbackRes.result?.status} total=${Date.now() - t0}ms`);
+            return ppFallbackRes;
+          }
+          ppRawFallback = ppFallbackRes;
+        }
+      } else if (hasPP) {
+        ppRawAttempted = true;
+        const pp = await handlePayProofVerification(
+          buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress, ['TELEBIRR'], detectedQrPayload
+        );
+        if (pp?.result?.code === 'TIMEOUT') ppTimedOut = true;
+        if (pp && isDefinitivePayProofOutcome(pp)) {
+          logger.info(`[perf] path=telebirr-direct-pp status=${pp.result?.status} total=${Date.now() - t0}ms`);
+          return pp;
+        }
+        ppRawFallback = pp;
+      }
+    } else if (hasPP) {
+      // Cloud path (direct portal unavailable): check client QR dup synchronously if instant,
+      // otherwise run PayProof + crop-OCR duplicate pre-check concurrently.
+      if (clientTelebirrRef) {
+        const instantDup = await dupPrecheckPromise;
+        if (instantDup) {
+          logger.info(`[perf] path=telebirr-qr-dup-precheck ref=${clientTelebirrRef} total=${Date.now() - t0}ms`);
+          return instantDup;
+        }
+      }
+
+      ppRawAttempted = true;
+      const ppAbort = new AbortController();
+      const ppPromiseRaw = handlePayProofVerification(
+        buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress, ['TELEBIRR'], detectedQrPayload, ppAbort.signal
+      ).catch(() => null);
+
+      const raceDupFirst = await firstUsable<VerificationOutcome>(
+        [
+          dupPrecheckPromise,
+          ppPromiseRaw.then((pp) => (pp && isDefinitivePayProofOutcome(pp) ? pp : null)),
+        ],
+        (v) => Boolean(v)
+      );
+
+      if (raceDupFirst) {
+        if (raceDupFirst.result?.skipCreditDeduction) {
+          ppAbort.abort();
+        }
+        if (raceDupFirst.result?.code === 'TIMEOUT') ppTimedOut = true;
+        logger.info(
+          `[perf] path=${raceDupFirst.result?.skipCreditDeduction ? 'telebirr-dup-precheck' : 'telebirr-direct-pp'} status=${raceDupFirst.result?.status} total=${Date.now() - t0}ms`
+        );
+        return raceDupFirst;
+      }
+
+      const pp = await ppPromiseRaw;
+      if (pp?.result?.code === 'TIMEOUT') ppTimedOut = true;
+      if (pp && isDefinitivePayProofOutcome(pp)) {
+        logger.info(`[perf] path=telebirr-direct-pp status=${pp.result?.status} total=${Date.now() - t0}ms`);
+        return pp;
+      }
+      ppRawFallback = pp;
+      logger.info(
+        `[image-verify] PayProof image attempt non-definitive (${pp?.result?.status || 'null'}:${pp?.result?.code || 'none'}) — running local QR/OCR fallback`
+      );
     }
-    ppRawFallback = pp;
-    logger.info(
-      `[image-verify] PayProof image attempt non-definitive (${pp?.result?.status || 'null'}:${pp?.result?.code || 'none'}) — running local QR/OCR fallback`
-    );
+  }
+
+  // Never launch a second PayProof call after a 12s PayProof timeout
+  if (ppTimedOut && ppRawFallback) {
+    logger.warn(`[perf] path=telebirr-pp-timeout-failfast total=${Date.now() - t0}ms`);
+    return ppRawFallback;
   }
 
   // 1. PayProof fallback for auto-detected cases where raw image wasn't uploaded yet
@@ -1120,8 +1475,15 @@ async function runImageVerificationInner(
     runPayProof();
   }
 
-  // 2. QR and OCR run in parallel (reuse detectedQrPayload if already decoded)
-  const ocrPromise = parseFileBuffer(buffer, mimetype).catch(() => null);
+  // 2. QR and OCR run in parallel (reuse detectedQrPayload or quickRefBox.value if already computed)
+  const ocrPromise = (quickRefBox.value?.txnReference
+    ? Promise.resolve({
+        provider: 'TELEBIRR' as const,
+        txnReference: quickRefBox.value.txnReference,
+        amount: quickRefBox.value.amount,
+        rawText: quickRefBox.value.rawText,
+      })
+    : parseFileBuffer(buffer, mimetype).catch(() => null));
   const fullQrPromise = detectedQrPayload
     ? Promise.resolve(detectedQrPayload)
     : decodeReceiptQr(buffer, mimetype).catch(() => null);

@@ -124,6 +124,7 @@ export interface VerifyPayProofOptions {
   pollIntervalMs?: number;
   qrPayload?: string;
   skipResize?: boolean;
+  signal?: AbortSignal;
   onProgress?: (stage: string) => void;
 }
 
@@ -239,12 +240,15 @@ export async function uploadReceiptToPayProof(
   filename = 'receipt.jpg',
   mimetype = 'image/jpeg',
   qrPayload?: string,
-  skipResize = false
+  skipResize = false,
+  signal?: AbortSignal
 ): Promise<{
   verificationId: number | string;
   initialStatus: string;
   requestId?: string;
   initialVerification?: PayProofVerificationData;
+  prepMs?: number;
+  uploadMs?: number;
 }> {
   const baseUrl = getBaseUrl();
   const secretKey = getSecretKey();
@@ -253,22 +257,38 @@ export async function uploadReceiptToPayProof(
     throw new Error('PAYPROOF_API_KEY / PAYPROOF_SECRET_KEY is not configured on the server.');
   }
 
-  // Pre-process, auto-rotate EXIF, flatten alpha, and resize with sharp while preserving crisp text/QR edges
+  // Pre-process, auto-rotate EXIF, flatten alpha, and resize with sharp while preserving crisp text/QR edges.
+  // Fast-skip Sharp re-encode if already an upright JPEG within 1400x2800 (e.g. Telegram 576x1280 photos).
+  const tPrep0 = Date.now();
   let bufferToUpload = imageBuffer;
   let uploadedContentType = mimetype || 'image/jpeg';
   if (!skipResize && mimetype.startsWith('image/')) {
     try {
-      bufferToUpload = await sharp(imageBuffer, { failOn: 'none' })
-        .rotate()
-        .flatten({ background: '#ffffff' })
-        .resize({ width: 1400, height: 2800, fit: 'inside', withoutEnlargement: true, fastShrinkOnLoad: true })
-        .jpeg({ quality: 90 })
-        .toBuffer();
-      uploadedContentType = 'image/jpeg';
+      const s = sharp(imageBuffer, { failOn: 'none' });
+      const meta = await s.metadata().catch(() => null);
+      const isCleanJpeg =
+        meta?.format === 'jpeg' &&
+        (!meta.orientation || meta.orientation === 1) &&
+        (meta.width ?? 0) > 0 &&
+        (meta.width ?? 0) <= 1400 &&
+        (meta.height ?? 0) <= 2800;
+
+      if (isCleanJpeg) {
+        uploadedContentType = 'image/jpeg';
+      } else {
+        bufferToUpload = await sharp(imageBuffer, { failOn: 'none' })
+          .rotate()
+          .flatten({ background: '#ffffff' })
+          .resize({ width: 1400, height: 2800, fit: 'inside', withoutEnlargement: true, fastShrinkOnLoad: true })
+          .jpeg({ quality: 90 })
+          .toBuffer();
+        uploadedContentType = 'image/jpeg';
+      }
     } catch (sharpErr: any) {
       logger.warn(`[PayProof] Image pre-resize skipped: ${sharpErr.message}`);
     }
   }
+  const prepMs = Date.now() - tPrep0;
 
   const formData = new FormData();
   formData.append('images[]', bufferToUpload, {
@@ -280,20 +300,25 @@ export async function uploadReceiptToPayProof(
   }
 
   const uploadUrl = `${baseUrl}/api/v1/verifications/`;
-  logger.info(`[PayProof] Uploading receipt image to ${uploadUrl} (field: images[], size: ${bufferToUpload.length} bytes)...`);
+  logger.info(
+    `[PayProof] Uploading receipt image to ${uploadUrl} (field: images[], size: ${bufferToUpload.length} bytes, prep=${prepMs}ms)...`
+  );
 
+  const tPost0 = Date.now();
   const response: AxiosResponse = await axios.post(uploadUrl, formData, {
     headers: {
       ...formData.getHeaders(),
       Authorization: `Bearer ${secretKey}`,
       Accept: 'application/json',
     },
-    timeout: 15000,
+    timeout: Math.min(12000, DEFAULT_TIMEOUT_MS),
     httpsAgent: payproofAgent,
+    signal,
   });
+  const uploadMs = Date.now() - tPost0;
 
   const requestId = (response.headers['x-request-id'] || response.headers['x-correlation-id']) as string | undefined;
-  logger.info(`[PayProof] Upload response HTTP ${response.status} | X-Request-Id: ${requestId || 'none'}`);
+  logger.info(`[PayProof] Upload response HTTP ${response.status} in ${uploadMs}ms | X-Request-Id: ${requestId || 'none'}`);
 
   const data = response.data;
   const initialVerification: PayProofVerificationData | undefined = data?.verification || (data?.status ? data : undefined);
@@ -304,7 +329,7 @@ export async function uploadReceiptToPayProof(
     throw new Error(`PayProof did not return a verification ID. Response: ${JSON.stringify(data)}`);
   }
 
-  return { verificationId, initialStatus, requestId, initialVerification };
+  return { verificationId, initialStatus, requestId, initialVerification, prepMs, uploadMs };
 }
 
 /**
@@ -318,6 +343,7 @@ export async function pollPayProofVerification(
   options?: {
     timeoutMs?: number;
     intervalMs?: number;
+    signal?: AbortSignal;
     onProgress?: (status: string) => void;
   }
 ): Promise<{ data: PayProofVerificationData; requestId?: string }> {
@@ -332,6 +358,9 @@ export async function pollPayProofVerification(
   let lastRequestId: string | undefined;
 
   while (Date.now() - startTime < timeoutMs) {
+    if (options?.signal?.aborted) {
+      throw new Error('PayProof polling aborted');
+    }
     const elapsed = Date.now() - startTime;
     const perReqTimeout = Math.min(8000, Math.max(2000, timeoutMs - elapsed + 1000));
 
@@ -343,6 +372,7 @@ export async function pollPayProofVerification(
         },
         timeout: perReqTimeout,
         httpsAgent: payproofAgent,
+        signal: options?.signal,
       });
 
       lastRequestId = (response.headers['x-request-id'] || response.headers['x-correlation-id']) as string | undefined;
@@ -364,6 +394,9 @@ export async function pollPayProofVerification(
         return { data: verification, requestId: lastRequestId };
       }
     } catch (pollErr: any) {
+      if (options?.signal?.aborted || pollErr?.code === 'ERR_CANCELED') {
+        throw new Error('PayProof polling aborted');
+      }
       const status = pollErr.response?.status;
       if (status === 404) {
         throw new Error(`PayProof verification #${verificationId} not found.`);
@@ -380,7 +413,18 @@ export async function pollPayProofVerification(
         : totalElapsed < 6000
         ? 400
         : 700;
-    await new Promise((resolve) => setTimeout(resolve, nextWait));
+    await new Promise<void>((resolve) => {
+      if (options?.signal?.aborted) return resolve();
+      const t = setTimeout(() => {
+        options?.signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, nextWait);
+      const onAbort = () => {
+        clearTimeout(t);
+        resolve();
+      };
+      options?.signal?.addEventListener('abort', onAbort, { once: true });
+    });
   }
 
   throw new Error(`Verification timed out after ${Math.round(timeoutMs / 1000)} seconds. Upstream PayProof engine still processing.`);
@@ -920,37 +964,53 @@ export async function verifyReceiptWithPayProof(
   options?: VerifyPayProofOptions
 ): Promise<PayProofVerificationResult> {
   const t0 = Date.now();
+  const totalBudgetMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const fallbackProvider: PayProofProvider = options?.expectedProvider ?? options?.allowedProviders?.[0] ?? 'TELEBIRR';
+  let prepMs = 0;
+  let uploadMs = 0;
+  let pollMs = 0;
 
   try {
     options?.onProgress?.('reading');
 
     // Step 1: Upload receipt image
-    const { verificationId, requestId: uploadReqId, initialVerification } = await uploadReceiptToPayProof(
+    const uploadRes = await uploadReceiptToPayProof(
       imageBuffer,
       filename,
       mimetype,
       options?.qrPayload,
-      options?.skipResize ?? false
+      options?.skipResize ?? false,
+      options?.signal
     );
+    const { verificationId, requestId: uploadReqId, initialVerification } = uploadRes;
+    prepMs = uploadRes.prepMs ?? 0;
+    uploadMs = uploadRes.uploadMs ?? 0;
 
-    // Step 2: Poll status until complete (or short-circuit if upload response already has terminal/portal data)
+    // Step 2: Poll status within remaining 12s budget (or short-circuit if upload already returned terminal data)
     let data: PayProofVerificationData;
     let activeRequestId = uploadReqId;
     if (isPayProofReady(initialVerification)) {
       data = initialVerification!;
     } else {
       options?.onProgress?.('checking_bank');
+      const remainingMs = totalBudgetMs - (Date.now() - t0);
+      if (remainingMs <= 200) {
+        throw new Error(`Verification timed out after ${Math.round(totalBudgetMs / 1000)} seconds before polling.`);
+      }
+      const tPoll0 = Date.now();
       const polled = await pollPayProofVerification(verificationId, {
-        timeoutMs: options?.timeoutMs,
+        timeoutMs: remainingMs,
         intervalMs: options?.pollIntervalMs,
+        signal: options?.signal,
         onProgress: options?.onProgress,
       });
+      pollMs = Date.now() - tPoll0;
       data = polled.data;
       activeRequestId = polled.requestId || uploadReqId;
     }
 
     // Step 3: Resolve any concurrent account lookup and validate/parse PayProof data
+    const tVal0 = Date.now();
     const resolvedAccounts = options?.registeredAccounts
       ? await options.registeredAccounts
       : undefined;
@@ -963,13 +1023,20 @@ export async function verifyReceiptWithPayProof(
       maxAgeHours: options?.maxAgeHours,
       requestId: activeRequestId,
     });
+    const validateMs = Date.now() - tVal0;
 
     result.verificationId = verificationId;
     result.durationMs = Date.now() - t0;
+    logger.info(
+      `[pp-timing] id=${verificationId} prep=${prepMs}ms upload=${uploadMs}ms poll=${pollMs}ms validate=${validateMs}ms total=${result.durationMs}ms status=${result.status}`
+    );
 
     return result;
   } catch (err: any) {
     const durationMs = Date.now() - t0;
+    logger.info(
+      `[pp-timing] prep=${prepMs}ms upload=${uploadMs}ms poll=${pollMs}ms total=${durationMs}ms status=ERROR msg=${err?.message || 'unknown'}`
+    );
     const httpStatus = err?.response?.status;
     const errCode = String(err?.code || '').toUpperCase();
     const is402 = httpStatus === 402;

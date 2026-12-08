@@ -504,6 +504,65 @@ export const parseFileBuffer = async (fileBuffer: Buffer, mimetype: string): Pro
   }
 };
 
+/**
+ * Fast crop-OCR pass (~0.3-0.8s) tailored for Telebirr screenshots:
+ * crops the middle-lower transaction details band (Transaction Number / Time / Type)
+ * so Tesseract skips the green banner & bottom chrome and extracts the reference quickly.
+ */
+export const extractTelebirrCropReference = async (
+  fileBuffer: Buffer,
+  mimetype: string
+): Promise<{ txnReference: string | null; amount: number | null; rawText: string } | null> => {
+  if (mimetype === 'application/pdf') {
+    try {
+      const pdfData = await pdfParse(fileBuffer, { max: 1 });
+      const text = pdfData?.text || '';
+      return {
+        txnReference: extractTelebirrReference(text),
+        amount: parseRawText(text).amount,
+        rawText: text,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const sharpMod = require('sharp');
+    const sharpFn: (input: Buffer, options?: any) => any = sharpMod.default ?? sharpMod;
+
+    const base = sharpFn(fileBuffer, { failOn: 'none' }).rotate().flatten({ background: '#ffffff' });
+    const meta = await base.metadata().catch(() => null);
+    const w = meta?.width || 0;
+    const h = meta?.height || 0;
+
+    let work = base;
+    if (w > 200 && h > Math.floor(w * 1.15)) {
+      const top = Math.floor(h * 0.30);
+      const cropHeight = Math.max(120, Math.min(h - top, Math.floor(h * 0.62)));
+      work = work.extract({ left: 0, top, width: w, height: cropHeight });
+    }
+
+    const croppedBuf = await preprocessImage(await work.toBuffer(), {
+      targetWidth: 1100,
+      upscaleMinWidth: 420,
+    });
+    const text = await runOcrJob(croppedBuf);
+    if (!text || !text.trim()) return null;
+
+    const parsed = parseRawText(text);
+    const txnReference = parsed.txnReference || extractTelebirrReference(text);
+    return {
+      txnReference,
+      amount: parsed.amount,
+      rawText: text,
+    };
+  } catch {
+    return null;
+  }
+};
+
 export const scrapeURLSession = async (url: string): Promise<ExtractedReceiptData> => {
   try {
     const response = await fetch(url);

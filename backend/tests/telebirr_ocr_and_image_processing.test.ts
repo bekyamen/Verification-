@@ -1,5 +1,5 @@
 import '../src/polyfills';
-import { describe, it, after } from 'node:test';
+import { describe, it, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import sharp from 'sharp';
 import axios from 'axios';
@@ -12,7 +12,7 @@ import {
 import {
   verifyReceiptWithPayProof,
 } from '../src/services/payproof.service';
-import { runImageVerification } from '../src/services/imageVerify.service';
+import { runImageVerification, clearImageDupCache } from '../src/services/imageVerify.service';
 import prisma from '../src/utils/prisma';
 
 async function buildTelebirrTestReceiptImage(opts: {
@@ -73,6 +73,10 @@ async function buildTelebirrTestReceiptImage(opts: {
 }
 
 describe('Telebirr OCR & Image Processing Pipeline', () => {
+  beforeEach(() => {
+    clearImageDupCache();
+  });
+
   after(async () => {
     await terminateOcrWorkers();
   });
@@ -312,7 +316,9 @@ describe('Telebirr OCR & Image Processing Pipeline', () => {
 
     it('skips quick detection and goes straight to PayProof when provider or providerHint is known, and handles duplicates without deep joins', async () => {
       const prevKey = process.env.PAYPROOF_SECRET_KEY;
+      const prevDirect = process.env.TELEBIRR_DIRECT_ENABLED;
       process.env.PAYPROOF_SECRET_KEY = 'sk_live_test_dummy_key';
+      process.env.TELEBIRR_DIRECT_ENABLED = 'false';
 
       // Neutral white image with NO green pixels and NO QR code — proves detection was skipped
       const neutralImg = await sharp({
@@ -417,6 +423,281 @@ describe('Telebirr OCR & Image Processing Pipeline', () => {
         (axios as any).post = origPost;
         if (prevKey === undefined) delete process.env.PAYPROOF_SECRET_KEY;
         else process.env.PAYPROOF_SECRET_KEY = prevKey;
+        if (prevDirect === undefined) delete process.env.TELEBIRR_DIRECT_ENABLED;
+        else process.env.TELEBIRR_DIRECT_ENABLED = prevDirect;
+      }
+    });
+
+    it('returns instant SHA-256 image-hash duplicate without calling PayProof and returns crop-OCR duplicate before slow PayProof completes', async () => {
+      const prevKey = process.env.PAYPROOF_SECRET_KEY;
+      const prevDirect = process.env.TELEBIRR_DIRECT_ENABLED;
+      process.env.PAYPROOF_SECRET_KEY = 'sk_live_test_dummy_key';
+      process.env.TELEBIRR_DIRECT_ENABLED = 'false';
+
+      const receiptBuf = await buildTelebirrTestReceiptImage({
+        width: 576,
+        height: 1280,
+        ref: 'DKC72WKDPF',
+        amountText: '-6.00 (ETB)',
+        format: 'jpeg',
+      });
+
+      const origAccFindMany = prisma.bankSettlementAccount.findMany;
+      const origRecordFindFirst = prisma.verificationRecord.findFirst;
+      const origDailyReportUpsert = prisma.dailyReport.upsert;
+      const origPost = axios.post;
+
+      let postCount = 0;
+      (prisma.bankSettlementAccount as any).findMany = async () => [
+        { bankName: 'TELEBIRR', accountNumber: '0940395625', accountHolderName: 'BEREKET TEREFE' },
+      ];
+      (prisma.verificationRecord as any).findFirst = async () => ({
+        id: 'dup-fast',
+        amount: 6,
+        verifiedAt: new Date('2026-12-08T09:10:00Z'),
+        createdAt: new Date('2026-12-08T09:10:00Z'),
+        receivingAccount: '2519****5625',
+      });
+      (prisma.dailyReport as any).upsert = async () => ({});
+      let postAborted = false;
+      (axios as any).post = async (_url: string, _fd: any, cfg: any) => {
+        postCount += 1;
+        // Simulate a slow 5s PayProof upload/poll so crop-OCR dup pre-check must beat it
+        await new Promise<void>((r) => {
+          const t = setTimeout(r, 5000);
+          cfg?.signal?.addEventListener('abort', () => {
+            postAborted = true;
+            clearTimeout(t);
+            r();
+          }, { once: true });
+        });
+        return { status: 201, headers: {}, data: { id: 999, status: 'PROCESSING' } };
+      };
+
+      try {
+        const tStart = Date.now();
+        const firstDup = await runImageVerification({
+          buffer: receiptBuf,
+          mimetype: 'image/jpeg',
+          branchId: 'br-1',
+          cashierId: 'user-1',
+          organizationId: 'org-dup-fast',
+          provider: 'TELEBIRR',
+          skipQuota: true,
+        });
+        const firstElapsed = Date.now() - tStart;
+
+        assert.strictEqual(firstDup.status, 409);
+        assert.strictEqual(firstDup.result.status, 'FLAGGED_DUPLICATE');
+        assert.strictEqual(firstDup.result.txnReference, 'DKC72WKDPF');
+        assert.strictEqual(firstDup.result.skipCreditDeduction, true);
+        assert.strictEqual(postAborted, true);
+        assert(firstElapsed < 3500, `Crop-OCR dup precheck should finish well before 5s PayProof, took ${firstElapsed}ms`);
+
+        // Second submission of the exact same image bytes hits SHA-256 image cache in <50ms with 0 new uploads
+        const prevUploads = postCount;
+        const tHash = Date.now();
+        const hashDup = await runImageVerification({
+          buffer: receiptBuf,
+          mimetype: 'image/jpeg',
+          branchId: 'br-1',
+          cashierId: 'user-1',
+          organizationId: 'org-dup-fast',
+          provider: 'TELEBIRR',
+          skipQuota: true,
+        });
+        const hashElapsed = Date.now() - tHash;
+
+        assert.strictEqual(hashDup.status, 409);
+        assert.strictEqual(hashDup.result.status, 'FLAGGED_DUPLICATE');
+        assert.strictEqual(hashDup.result.skipCreditDeduction, true);
+        assert.strictEqual(postCount, prevUploads);
+        assert(hashElapsed < 100, `Hash cache hit took ${hashElapsed}ms`);
+      } finally {
+        (prisma.bankSettlementAccount as any).findMany = origAccFindMany;
+        (prisma.verificationRecord as any).findFirst = origRecordFindFirst;
+        (prisma.dailyReport as any).upsert = origDailyReportUpsert;
+        (axios as any).post = origPost;
+        if (prevKey === undefined) delete process.env.PAYPROOF_SECRET_KEY;
+        else process.env.PAYPROOF_SECRET_KEY = prevKey;
+        if (prevDirect === undefined) delete process.env.TELEBIRR_DIRECT_ENABLED;
+        else process.env.TELEBIRR_DIRECT_ENABLED = prevDirect;
+      }
+    });
+
+    it('fails fast on PayProof 12s timeout without falling through to a second PayProof call', async () => {
+      const prevKey = process.env.PAYPROOF_SECRET_KEY;
+      const prevDirect = process.env.TELEBIRR_DIRECT_ENABLED;
+      process.env.PAYPROOF_SECRET_KEY = 'sk_live_test_dummy_key';
+      process.env.TELEBIRR_DIRECT_ENABLED = 'false';
+
+      const receiptBuf = await buildTelebirrTestReceiptImage({
+        width: 576,
+        height: 1280,
+        ref: 'DKC72TIMEO',
+        amountText: '-25.00 (ETB)',
+        format: 'jpeg',
+      });
+
+      const origAccFindMany = prisma.bankSettlementAccount.findMany;
+      const origRecordFindFirst = prisma.verificationRecord.findFirst;
+      const origPost = axios.post;
+
+      let postCount = 0;
+      (prisma.bankSettlementAccount as any).findMany = async () => [
+        { bankName: 'TELEBIRR', accountNumber: '0940395625', accountHolderName: 'BEREKET TEREFE' },
+      ];
+      (prisma.verificationRecord as any).findFirst = async () => null;
+      (axios as any).post = async () => {
+        postCount += 1;
+        const err: any = new Error('timeout of 12000ms exceeded');
+        err.code = 'ECONNABORTED';
+        throw err;
+      };
+
+      try {
+        const outcome = await runImageVerification({
+          buffer: receiptBuf,
+          mimetype: 'image/jpeg',
+          branchId: 'br-1',
+          cashierId: 'user-1',
+          organizationId: 'org-timeout-test',
+          provider: 'TELEBIRR',
+          skipQuota: true,
+        });
+
+        assert.strictEqual(outcome.status, 502);
+        assert.strictEqual(outcome.result.status, 'FAILED_UPSTREAM');
+        assert.strictEqual(outcome.result.code, 'TIMEOUT');
+        assert.strictEqual(postCount, 1);
+      } finally {
+        (prisma.bankSettlementAccount as any).findMany = origAccFindMany;
+        (prisma.verificationRecord as any).findFirst = origRecordFindFirst;
+        (axios as any).post = origPost;
+        if (prevKey === undefined) delete process.env.PAYPROOF_SECRET_KEY;
+        else process.env.PAYPROOF_SECRET_KEY = prevKey;
+        if (prevDirect === undefined) delete process.env.TELEBIRR_DIRECT_ENABLED;
+        else process.env.TELEBIRR_DIRECT_ENABLED = prevDirect;
+      }
+    });
+
+    it('uses Ethio Telecom direct lookup as main path when TELEBIRR_DIRECT_ENABLED=true and skips PayProof', async () => {
+      const prevKey = process.env.PAYPROOF_SECRET_KEY;
+      const prevDirect = process.env.TELEBIRR_DIRECT_ENABLED;
+      process.env.PAYPROOF_SECRET_KEY = 'sk_live_test_dummy_key';
+      process.env.TELEBIRR_DIRECT_ENABLED = 'true';
+
+      const receiptBuf = await buildTelebirrTestReceiptImage({
+        width: 576,
+        height: 1280,
+        ref: 'DK91DIR777',
+        amountText: '-150.00 (ETB)',
+        format: 'jpeg',
+      });
+
+      const origBranchFindUnique = prisma.branch.findUnique;
+      const origRecordFindFirst = prisma.verificationRecord.findFirst;
+      const origRecordFindUnique = prisma.verificationRecord.findUnique;
+      const origRecordUpsert = prisma.verificationRecord.upsert;
+      const origDailyReportUpsert = prisma.dailyReport.upsert;
+      const origTx = prisma.$transaction;
+      const origGet = axios.get;
+      const origPost = axios.post;
+
+      let payproofPostCalled = false;
+      (prisma.branch as any).findUnique = async () => ({
+        id: 'br-1',
+        organizationId: 'org-direct-main',
+        organization: {
+          id: 'org-direct-main',
+          name: 'Direct Test Biz',
+          bankSettlementAccounts: [
+            {
+              id: 'acc-1',
+              bankName: 'TELEBIRR',
+              accountNumber: '0940395625',
+              accountHolderName: 'BEREKET TEREFE',
+              isActive: true,
+            },
+          ],
+        },
+      });
+      (prisma.verificationRecord as any).findFirst = async () => null;
+      (prisma.verificationRecord as any).findUnique = async () => null;
+      (prisma.verificationRecord as any).upsert = async ({ create }: any) => ({
+        id: 'rec-direct-1',
+        ...create,
+      });
+      (prisma.dailyReport as any).upsert = async () => ({});
+      (prisma as any).$transaction = async (fn: any) => fn(prisma);
+
+      (axios as any).get = async (url: string) => {
+        if (url.includes('transactioninfo.ethiotelecom.et/receipt/DK91DIR777')) {
+          return {
+            status: 200,
+            headers: {},
+            data: `
+              <html><body><table>
+                <tr><td>Payer Name</td><td>TEST PAYER</td></tr>
+                <tr><td>Payer Telebirr No</td><td>2519****1111</td></tr>
+                <tr><td>Credited Party Name</td><td>BEREKET TEREFE</td></tr>
+                <tr><td>Credited Party Account No</td><td>2519****5625</td></tr>
+                <tr><td>Transaction Status</td><td>Completed</td></tr>
+                <tr><td>Receipt No</td><td>DK91DIR777</td></tr>
+                <tr><td>Settled Amount</td><td>150.00 Birr</td></tr>
+              </table></body></html>
+            `,
+          };
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      };
+      let payproofAborted = false;
+      (axios as any).post = async (_url: string, _fd: any, cfg: any) => {
+        payproofPostCalled = true;
+        await new Promise<void>((r) => {
+          const t = setTimeout(r, 3000);
+          cfg?.signal?.addEventListener('abort', () => {
+            payproofAborted = true;
+            clearTimeout(t);
+            r();
+          }, { once: true });
+        });
+        return { status: 201, headers: {}, data: { id: 888, status: 'PROCESSING' } };
+      };
+
+      try {
+        const outcome = await runImageVerification({
+          buffer: receiptBuf,
+          mimetype: 'image/jpeg',
+          branchId: 'br-1',
+          cashierId: 'user-1',
+          organizationId: 'org-direct-main',
+          provider: 'TELEBIRR',
+          expectedAmount: 150,
+          skipQuota: true,
+        });
+
+        assert.strictEqual(outcome.status, 200);
+        assert.strictEqual(outcome.result.status, 'VERIFIED');
+        assert.strictEqual(outcome.result.txnReference, 'DK91DIR777');
+        assert.strictEqual(Number(outcome.result.amount), 150);
+        // Direct lookup won immediately without waiting for slow PayProof fallback (aborted if started)
+        if (payproofPostCalled) {
+          assert.strictEqual(payproofAborted, true);
+        }
+      } finally {
+        (prisma.branch as any).findUnique = origBranchFindUnique;
+        (prisma.verificationRecord as any).findFirst = origRecordFindFirst;
+        (prisma.verificationRecord as any).findUnique = origRecordFindUnique;
+        (prisma.verificationRecord as any).upsert = origRecordUpsert;
+        (prisma.dailyReport as any).upsert = origDailyReportUpsert;
+        (prisma as any).$transaction = origTx;
+        (axios as any).get = origGet;
+        (axios as any).post = origPost;
+        if (prevKey === undefined) delete process.env.PAYPROOF_SECRET_KEY;
+        else process.env.PAYPROOF_SECRET_KEY = prevKey;
+        if (prevDirect === undefined) delete process.env.TELEBIRR_DIRECT_ENABLED;
+        else process.env.TELEBIRR_DIRECT_ENABLED = prevDirect;
       }
     });
   });
