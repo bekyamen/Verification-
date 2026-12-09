@@ -26,6 +26,7 @@ import {
   updateBranch,
   deleteBranch,
 } from '../controllers/branch.controller';
+import { getOwnerTransactionReportHandler } from '../controllers/ownerReport.controller';
 import { runStatusProviderProbe, getStatusCapabilities } from '../services/statusProbeService';
 import {
   broadcastAnnouncement,
@@ -155,6 +156,7 @@ router.patch('/branches/:id', requireAuth, requireAdmin, updateBranch);
 router.delete('/branches/:id', requireAuth, requireAdmin, deleteBranch);
 
 // ── Manager/Owner Reporting Endpoints (Admin Only) ────────────────────────────
+router.get('/reports/transactions', requireAuth, requireAdmin, getOwnerTransactionReportHandler);
 router.get('/reports/daily', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
   const user = req.user;
   if (!user || !user.branchId) {

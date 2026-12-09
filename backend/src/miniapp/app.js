@@ -205,7 +205,7 @@ async function navTo(tab, opts = {}) {
   const isAdmin = isAdminRole();
 
   // If cashier tries to open admin tabs, guard it
-  if (!isAdmin && (tab === 'home' || tab === 'accounts' || tab === 'cashiers')) {
+  if (!isAdmin && (tab === 'home' || tab === 'accounts' || tab === 'cashiers' || tab === 'reports')) {
     haptic('warning');
     showScreen('forbidden');
     return;
@@ -238,6 +238,7 @@ async function navTo(tab, opts = {}) {
   if (tab === 'verify')   initVerifyScreen();
   if (tab === 'accounts') loadAccounts();
   if (tab === 'cashiers') loadCashiers();
+  if (tab === 'reports')  initReportsScreen();
   if (tab === 'profile')  loadProfile();
 }
 
@@ -2417,4 +2418,372 @@ function setLoading(btnId, loading) {
 
 function escHtml(str) {
   return String(str || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+// ── OWNER TRANSACTION REPORT ─────────────────────────────────────────────────
+const _reportState = {
+  range: '7d',
+  branchId: 'all',
+  cashierId: 'all',
+  provider: 'ALL',
+  status: 'ALL',
+  loading: false,
+  data: null,
+};
+
+function fmtReportEtb(amount) {
+  return Number(amount || 0).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+function fmtReportDateTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  try {
+    return d.toLocaleString('en-US', {
+      timeZone: 'Africa/Addis_Ababa',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch (_) {
+    return d.toISOString().slice(0, 16).replace('T', ' ');
+  }
+}
+
+function reportStatusBadge(status) {
+  switch (String(status || '').toUpperCase()) {
+    case 'VERIFIED':
+      return { bg: 'rgba(16,185,129,0.18)', color: '#34d399', label: 'Verified' };
+    case 'FLAGGED_DUPLICATE':
+      return { bg: 'rgba(245,158,11,0.18)', color: '#fbbf24', label: 'Duplicate' };
+    case 'AMOUNT_MISMATCH':
+      return { bg: 'rgba(249,115,22,0.18)', color: '#fb923c', label: 'Mismatch' };
+    case 'FAILED_UPSTREAM':
+      return { bg: 'rgba(148,163,184,0.18)', color: '#cbd5e1', label: 'Unverifiable' };
+    default:
+      return { bg: 'rgba(239,68,68,0.18)', color: '#f87171', label: 'Rejected' };
+  }
+}
+
+function syncReportRangePills() {
+  ['today', '7d', '30d', 'all', 'custom'].forEach((r) => {
+    const btn = document.getElementById(`rep-range-${r}`);
+    if (btn) btn.classList.toggle('active', _reportState.range === r);
+  });
+  const customBox = document.getElementById('rep-custom-dates');
+  if (customBox) {
+    customBox.style.display = _reportState.range === 'custom' ? 'grid' : 'none';
+  }
+}
+
+function initReportsScreen() {
+  const startEl = document.getElementById('rep-start-date');
+  const endEl = document.getElementById('rep-end-date');
+  const todayStr = new Date().toISOString().slice(0, 10);
+  if (startEl && !startEl.value) startEl.value = todayStr;
+  if (endEl && !endEl.value) endEl.value = todayStr;
+  syncReportRangePills();
+  loadOwnerReports(false);
+}
+
+function setReportRange(range) {
+  haptic('selection');
+  _reportState.range = range;
+  syncReportRangePills();
+  loadOwnerReports(false);
+}
+
+function onReportBranchChange(branchId) {
+  haptic('selection');
+  _reportState.branchId = branchId || 'all';
+  _reportState.cashierId = 'all';
+  loadOwnerReports(false);
+}
+
+function onReportStatusChange(status) {
+  haptic('selection');
+  _reportState.status = status || 'ALL';
+  loadOwnerReports(false);
+}
+
+function toggleReportProvider(provider) {
+  haptic('selection');
+  _reportState.provider = _reportState.provider === provider ? 'ALL' : provider;
+  loadOwnerReports(false);
+}
+
+function selectReportCashier(cashierId) {
+  haptic('selection');
+  _reportState.cashierId = _reportState.cashierId === cashierId ? 'all' : cashierId;
+  loadOwnerReports(false);
+}
+
+function clearReportFilters() {
+  haptic('selection');
+  _reportState.cashierId = 'all';
+  _reportState.provider = 'ALL';
+  _reportState.status = 'ALL';
+  const statusEl = document.getElementById('rep-status-select');
+  if (statusEl) statusEl.value = 'ALL';
+  loadOwnerReports(false);
+}
+
+async function loadOwnerReports(isRefresh) {
+  if (!isAdminRole()) return;
+  const btn = document.getElementById('rep-refresh-btn');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = isRefresh ? 'Refreshing…' : 'Loading…';
+  }
+
+  const sp = new URLSearchParams();
+  sp.set('range', _reportState.range);
+  if (_reportState.range === 'custom') {
+    const startVal = document.getElementById('rep-start-date')?.value;
+    const endVal = document.getElementById('rep-end-date')?.value;
+    if (startVal) sp.set('startDate', startVal);
+    if (endVal) sp.set('endDate', endVal);
+  }
+  if (_reportState.branchId && _reportState.branchId !== 'all') {
+    sp.set('branchId', _reportState.branchId);
+  }
+  if (_reportState.cashierId && _reportState.cashierId !== 'all') {
+    sp.set('cashierId', _reportState.cashierId);
+  }
+  if (_reportState.provider && _reportState.provider !== 'ALL') {
+    sp.set('provider', _reportState.provider);
+  }
+  if (_reportState.status && _reportState.status !== 'ALL') {
+    sp.set('status', _reportState.status);
+  }
+  sp.set('limit', '60');
+  sp.set('_t', String(Date.now()));
+
+  const { ok, data } = await api('GET', `/reports/transactions?${sp.toString()}`);
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = 'Refresh';
+  }
+
+  if (!ok) {
+    toast('❌ ' + (data?.error || 'Failed to load transaction report'));
+    return;
+  }
+
+  _reportState.data = data;
+  renderOwnerReport(data);
+}
+
+function renderOwnerReport(data) {
+  const subtitleEl = document.getElementById('rep-window-subtitle');
+  if (subtitleEl) {
+    if (data.window?.range === 'all') {
+      subtitleEl.textContent = 'All recorded activity';
+    } else if (data.window?.startDate && data.window?.endDate) {
+      subtitleEl.textContent =
+        data.window.startDate === data.window.endDate
+          ? `EAT · ${data.window.startDate}`
+          : `EAT · ${data.window.startDate} → ${data.window.endDate}`;
+    } else {
+      subtitleEl.textContent = 'Per-cashier & branch breakdown';
+    }
+  }
+
+  // Branch selector
+  const branchSelect = document.getElementById('rep-branch-select');
+  const filtersRow = document.getElementById('rep-filters-row');
+  const branches = Array.isArray(data.branches) ? data.branches : [];
+  if (branchSelect && filtersRow) {
+    if (branches.length > 1) {
+      branchSelect.style.display = 'block';
+      filtersRow.style.gridTemplateColumns = '1fr 1fr';
+      branchSelect.innerHTML =
+        `<option value="all">All Branches (${branches.length})</option>` +
+        branches
+          .map(
+            (b) =>
+              `<option value="${escHtml(b.id)}" ${b.id === _reportState.branchId ? 'selected' : ''}>${escHtml(b.name)}</option>`
+          )
+          .join('');
+    } else {
+      branchSelect.style.display = 'none';
+      filtersRow.style.gridTemplateColumns = '1fr';
+    }
+  }
+
+  // Summary Grid
+  const s = data.summary || {};
+  const issueTotal =
+    Number(s.duplicateCount || 0) +
+    Number(s.mismatchCount || 0) +
+    Number(s.failedCount || 0) +
+    Number(s.unverifiableCount || 0);
+  const summaryEl = document.getElementById('rep-summary-grid');
+  if (summaryEl) {
+    summaryEl.innerHTML = `
+      <div style="background:rgba(16,185,129,0.1);border:1px solid rgba(16,185,129,0.26);border-radius:15px;padding:12px 13px;">
+        <div style="font-size:10.5px;color:#6ee7b7;font-weight:700;text-transform:uppercase;">Verified Volume</div>
+        <div style="font-size:18px;font-weight:800;color:#fff;margin-top:4px;">${fmtReportEtb(s.verifiedAmountEtb)} <span style="font-size:11px;color:#94a3b8;">ETB</span></div>
+        <div style="font-size:11px;color:#94a3b8;margin-top:3px;">${Number(s.verifiedCount || 0)} verified receipts</div>
+      </div>
+      <div style="background:rgba(56,189,248,0.1);border:1px solid rgba(56,189,248,0.26);border-radius:15px;padding:12px 13px;">
+        <div style="font-size:10.5px;color:#7dd3fc;font-weight:700;text-transform:uppercase;">Success Rate</div>
+        <div style="font-size:18px;font-weight:800;color:#fff;margin-top:4px;">${Number(s.successRatePct || 0)}%</div>
+        <div style="font-size:11px;color:#94a3b8;margin-top:3px;">${Number(s.verifiedCount || 0)} / ${Number(s.totalRequests || 0)} checks</div>
+      </div>
+      <div style="background:rgba(245,158,11,0.09);border:1px solid rgba(245,158,11,0.24);border-radius:15px;padding:11px 13px;">
+        <div style="font-size:10.5px;color:#fcd34d;font-weight:700;text-transform:uppercase;">Flagged / Issues</div>
+        <div style="font-size:16px;font-weight:800;color:#fff;margin-top:3px;">${issueTotal}</div>
+        <div style="font-size:11px;color:#94a3b8;margin-top:2px;">${Number(s.duplicateCount || 0)} dup · ${Number(s.mismatchCount || 0)} mismatch</div>
+      </div>
+      <div style="background:rgba(168,85,247,0.09);border:1px solid rgba(168,85,247,0.24);border-radius:15px;padding:11px 13px;">
+        <div style="font-size:10.5px;color:#d8b4fe;font-weight:700;text-transform:uppercase;">Active Cashiers</div>
+        <div style="font-size:16px;font-weight:800;color:#fff;margin-top:3px;">${Number(s.activeCashiersCount || 0)} / ${Number(s.totalCashiersCount || 0)}</div>
+        <div style="font-size:11px;color:#94a3b8;margin-top:2px;">Active in window</div>
+      </div>
+    `;
+  }
+
+  // Provider breakdown
+  const provWrap = document.getElementById('rep-providers-wrap');
+  const provList = document.getElementById('rep-providers-list');
+  const providers = Array.isArray(data.byProvider) ? data.byProvider : [];
+  if (provWrap && provList) {
+    if (providers.length === 0) {
+      provWrap.style.display = 'none';
+    } else {
+      provWrap.style.display = 'block';
+      provList.innerHTML = providers
+        .map((p) => {
+          const active = _reportState.provider === p.provider;
+          return `
+            <button onclick="toggleReportProvider('${escHtml(p.provider)}')" style="flex-shrink:0;text-align:left;padding:10px 12px;border-radius:12px;background:${active ? 'rgba(56,189,248,0.18)' : 'rgba(10,18,36,0.78)'};border:${active ? '1px solid rgba(56,189,248,0.55)' : '1px solid rgba(255,255,255,0.08)'};color:#fff;cursor:pointer;min-width:118px;">
+              <div style="font-size:12px;font-weight:700;color:${active ? '#7dd3fc' : '#e2e8f0'};">${escHtml(p.label)}</div>
+              <div style="font-size:13.5px;font-weight:800;margin-top:3px;">${fmtReportEtb(p.verifiedAmountEtb)} <span style="font-size:10px;color:#94a3b8;">ETB</span></div>
+              <div style="font-size:11px;color:#94a3b8;margin-top:2px;">${p.verifiedCount} ok · ${p.totalRequests} total</div>
+            </button>
+          `;
+        })
+        .join('');
+    }
+  }
+
+  // Per-cashier breakdown
+  const cashiers = Array.isArray(data.cashiers) ? data.cashiers : [];
+  const cashLabel = document.getElementById('rep-cashiers-label');
+  const clearCashierBtn = document.getElementById('rep-clear-cashier-btn');
+  const cashList = document.getElementById('rep-cashiers-list');
+  if (cashLabel) cashLabel.textContent = `Per-Cashier Breakdown (${cashiers.length})`;
+  if (clearCashierBtn) clearCashierBtn.style.display = _reportState.cashierId !== 'all' ? 'inline-block' : 'none';
+
+  if (cashList) {
+    if (cashiers.length === 0) {
+      cashList.innerHTML = `<div class="card" style="padding:18px;text-align:center;color:var(--hint);font-size:13px;">No cashier activity found for this period.</div>`;
+    } else {
+      cashList.innerHTML = cashiers
+        .map((c) => {
+          const isSelected = _reportState.cashierId === c.cashierId;
+          const issues =
+            Number(c.duplicateCount || 0) +
+            Number(c.mismatchCount || 0) +
+            Number(c.unverifiableCount || 0) +
+            Number(c.failedCount || 0);
+          const barW = Math.min(100, Math.max(c.verifiedAmountEtb > 0 ? 4 : 0, Number(c.amountSharePct || 0)));
+          const roleBg = c.role === 'OWNER' || c.role === 'MANAGER' ? 'rgba(168,85,247,0.2)' : 'rgba(56,189,248,0.16)';
+          const roleColor = c.role === 'OWNER' || c.role === 'MANAGER' ? '#d8b4fe' : '#7dd3fc';
+          const provChips = (c.byProvider || [])
+            .slice(0, 3)
+            .map((bp) => `<span style="padding:2px 7px;border-radius:999px;background:rgba(255,255,255,0.06);color:#cbd5e1;">${escHtml(bp.label)}: ${bp.verifiedCount}</span>`)
+            .join('');
+
+          return `
+            <button onclick="selectReportCashier('${escHtml(c.cashierId)}')" style="width:100%;text-align:left;background:${isSelected ? 'rgba(16,185,129,0.15)' : 'rgba(10,18,36,0.78)'};border:${isSelected ? '1.5px solid rgba(16,185,129,0.55)' : '1px solid rgba(255,255,255,0.08)'};border-radius:16px;padding:13px 14px;color:#fff;cursor:pointer;margin-bottom:10px;display:block;">
+              <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+                <div style="min-width:0;">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <strong style="font-size:14.5px;color:#fff;">${escHtml(c.fullName)}</strong>
+                    <span style="font-size:10px;font-weight:700;padding:2px 6px;border-radius:6px;background:${roleBg};color:${roleColor};">${escHtml(c.role)}</span>
+                    ${!c.isActive && c.role !== 'API' ? '<span style="font-size:10px;font-weight:700;padding:2px 6px;border-radius:6px;background:rgba(239,68,68,0.16);color:#fca5a5;">Inactive</span>' : ''}
+                  </div>
+                  <div style="font-size:11.5px;color:#94a3b8;margin-top:3px;">${escHtml(c.branchName)} · Last active ${escHtml(fmtReportDateTime(c.lastActiveAt))}</div>
+                </div>
+                <div style="text-align:right;flex-shrink:0;">
+                  <div style="font-size:14.5px;font-weight:800;color:#34d399;">${fmtReportEtb(c.verifiedAmountEtb)} <span style="font-size:10.5px;color:#94a3b8;">ETB</span></div>
+                  <div style="font-size:11px;color:#94a3b8;margin-top:2px;">${c.verifiedCount} ok / ${c.totalRequests} (${c.successRatePct}%)</div>
+                </div>
+              </div>
+              <div style="margin-top:8px;height:5px;border-radius:999px;background:rgba(255,255,255,0.07);overflow:hidden;">
+                <div style="width:${barW}%;height:100%;border-radius:999px;background:${isSelected ? '#34d399' : 'linear-gradient(90deg,#10b981,#38bdf8)'};"></div>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:8px;font-size:11px;color:#cbd5e1;">
+                <span style="color:#94a3b8;">${c.amountSharePct}% share</span>
+                ${issues > 0 ? `<span style="color:#fbbf24;">· ${c.duplicateCount} dup · ${c.mismatchCount} mismatch · ${c.failedCount + c.unverifiableCount} fail</span>` : ''}
+                ${provChips}
+              </div>
+            </button>
+          `;
+        })
+        .join('');
+    }
+  }
+
+  // Transactions feed
+  const txs = Array.isArray(data.transactions) ? data.transactions : [];
+  const selectedCashierObj =
+    _reportState.cashierId !== 'all'
+      ? cashiers.find((c) => c.cashierId === _reportState.cashierId)
+      : null;
+  const txLabel = document.getElementById('rep-txs-label');
+  const clearFiltersBtn = document.getElementById('rep-clear-filters-btn');
+  const txList = document.getElementById('rep-txs-list');
+
+  if (txLabel) {
+    txLabel.textContent = selectedCashierObj
+      ? `${selectedCashierObj.fullName}'s Transactions (${data.transactionsTotalMatched || 0})`
+      : `Transactions (${data.transactionsTotalMatched || 0})`;
+  }
+  if (clearFiltersBtn) {
+    const hasFilter =
+      _reportState.cashierId !== 'all' ||
+      _reportState.provider !== 'ALL' ||
+      _reportState.status !== 'ALL';
+    clearFiltersBtn.style.display = hasFilter ? 'inline-block' : 'none';
+  }
+
+  if (txList) {
+    if (txs.length === 0) {
+      txList.innerHTML = `<div class="card" style="padding:18px;text-align:center;color:var(--hint);font-size:13px;">No transactions match your filters.</div>`;
+    } else {
+      txList.innerHTML = txs
+        .map((tx) => {
+          const badge = reportStatusBadge(tx.status);
+          return `
+            <div style="background:rgba(10,18,36,0.78);border:1px solid rgba(255,255,255,0.08);border-radius:14px;padding:12px 13px;margin-bottom:8px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                <div style="display:flex;align-items:center;gap:7px;min-width:0;">
+                  <span style="font-size:13.5px;font-weight:700;color:#fff;">${escHtml(tx.providerLabel)}</span>
+                  <span style="font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:999px;background:${badge.bg};color:${badge.color};">${escHtml(badge.label)}</span>
+                </div>
+                <div style="font-size:14px;font-weight:800;color:#fff;flex-shrink:0;">${fmtReportEtb(tx.amount)} ETB</div>
+              </div>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:5px;font-size:12px;color:#94a3b8;">
+                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">👤 ${escHtml(tx.cashierName)} · ${escHtml(tx.branchName)}</span>
+                <span style="flex-shrink:0;">${escHtml(fmtReportDateTime(tx.createdAt))}</span>
+              </div>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:4px;font-size:11.5px;color:#64748b;">
+                <span style="font-family:monospace;">Ref: ${escHtml(tx.txnReference)}</span>
+                ${tx.payerName ? `<span>Payer: ${escHtml(tx.payerName)}</span>` : ''}
+              </div>
+              ${tx.mismatchReason && tx.status !== 'VERIFIED' ? `<div style="margin-top:5px;font-size:11.5px;color:#fbbf24;background:rgba(245,158,11,0.08);padding:5px 8px;border-radius:8px;">${escHtml(tx.mismatchReason)}</div>` : ''}
+            </div>
+          `;
+        })
+        .join('');
+    }
+  }
 }

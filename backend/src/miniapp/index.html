@@ -802,6 +802,18 @@
         </div>
         <span style="font-size: 20px; color: #64748b; font-weight: 600;">›</span>
       </div>
+
+      <!-- 5. Transaction Report & Cashier Breakdown -->
+      <div onclick="navTo('reports')" style="background: rgba(10, 18, 36, 0.78); backdrop-filter: blur(12px); border: 1px solid rgba(255, 255, 255, 0.08); border-left: 3.5px solid #10b981; border-radius: 18px; padding: 14px 16px; display: flex; align-items: center; gap: 14px; cursor: pointer; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25); user-select: none;">
+        <div style="width: 48px; height: 48px; border-radius: 14px; background: linear-gradient(135deg, #10b981 0%, #059669 100%); display: flex; align-items: center; justify-content: center; flex-shrink: 0; font-size: 22px; box-shadow: 0 4px 12px rgba(16, 185, 129, 0.3);">
+          📊
+        </div>
+        <div style="flex: 1; min-width: 0;">
+          <strong style="font-size: 15.5px; font-weight: 700; color: #ffffff; display: block;">Transaction Report</strong>
+          <p style="font-size: 12px; color: #8fa2bd; margin: 3px 0 0; line-height: 1.3;">Total collections and per-cashier breakdown</p>
+        </div>
+        <span style="font-size: 20px; color: #64748b; font-weight: 600;">›</span>
+      </div>
     </div>
   </div>
 </div>
@@ -1090,6 +1102,75 @@
 
   <div style="padding: 10px 14px 20px;">
     <button class="btn danger" onclick="logout()">Sign Out</button>
+  </div>
+</div>
+
+<!-- ── Screen: Owner Transaction Report (Admin Only) ─────────────── -->
+<div id="screen-reports" class="screen">
+  <div class="header" style="justify-content: space-between; align-items: center;">
+    <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+      <button onclick="navTo('home')" aria-label="Back" style="width:36px;height:36px;border-radius:10px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);color:#fff;font-size:18px;font-weight:700;cursor:pointer;flex-shrink:0;">‹</button>
+      <div class="header-title-box">
+        <h1>Transaction Report</h1>
+        <p id="rep-window-subtitle">Per-cashier &amp; branch breakdown</p>
+      </div>
+    </div>
+    <button class="btn" id="rep-refresh-btn" onclick="loadOwnerReports(true)" style="width:auto;padding:8px 12px;font-size:12px;background:rgba(56,189,248,0.16);border:1px solid rgba(56,189,248,0.35);color:#38bdf8;">Refresh</button>
+  </div>
+
+  <!-- Range Pills -->
+  <div style="display:flex;gap:6px;overflow-x:auto;padding:0 14px 10px;">
+    <button class="tab-pill active" id="rep-range-today" onclick="setReportRange('today')" style="flex:0 0 auto;padding:7px 12px;">Today</button>
+    <button class="tab-pill" id="rep-range-7d" onclick="setReportRange('7d')" style="flex:0 0 auto;padding:7px 12px;">7 Days</button>
+    <button class="tab-pill" id="rep-range-30d" onclick="setReportRange('30d')" style="flex:0 0 auto;padding:7px 12px;">30 Days</button>
+    <button class="tab-pill" id="rep-range-all" onclick="setReportRange('all')" style="flex:0 0 auto;padding:7px 12px;">All Time</button>
+    <button class="tab-pill" id="rep-range-custom" onclick="setReportRange('custom')" style="flex:0 0 auto;padding:7px 12px;">Custom</button>
+  </div>
+
+  <!-- Custom Dates -->
+  <div id="rep-custom-dates" style="display:none;grid-template-columns:1fr 1fr;gap:8px;padding:0 14px 10px;">
+    <input type="date" id="rep-start-date" onchange="loadOwnerReports(false)" style="padding:9px 10px;font-size:12.5px;" />
+    <input type="date" id="rep-end-date" onchange="loadOwnerReports(false)" style="padding:9px 10px;font-size:12.5px;" />
+  </div>
+
+  <!-- Filters -->
+  <div id="rep-filters-row" style="display:grid;grid-template-columns:1fr;gap:8px;padding:0 14px 14px;">
+    <select id="rep-branch-select" onchange="onReportBranchChange(this.value)" style="display:none;padding:9px 10px;font-size:12.5px;">
+      <option value="all">All Branches</option>
+    </select>
+    <select id="rep-status-select" onchange="onReportStatusChange(this.value)" style="padding:9px 10px;font-size:12.5px;">
+      <option value="ALL">All Outcomes</option>
+      <option value="VERIFIED">Verified Only</option>
+      <option value="FLAGGED_DUPLICATE">Duplicates</option>
+      <option value="AMOUNT_MISMATCH">Amount Mismatches</option>
+      <option value="FAILED">All Non-Verified</option>
+    </select>
+  </div>
+
+  <!-- Body container -->
+  <div id="rep-body" style="padding:0 14px 90px;">
+    <div id="rep-summary-grid" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px;"></div>
+
+    <div id="rep-providers-wrap" style="display:none;margin-bottom:16px;">
+      <div class="section-label" style="margin:0 0 8px;">By Bank / Provider (tap to filter)</div>
+      <div id="rep-providers-list" style="display:flex;gap:8px;overflow-x:auto;padding-bottom:4px;"></div>
+    </div>
+
+    <div style="margin-bottom:18px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <div class="section-label" id="rep-cashiers-label" style="margin:0;">Per-Cashier Breakdown</div>
+        <button id="rep-clear-cashier-btn" onclick="selectReportCashier('all')" style="display:none;background:none;border:none;color:#38bdf8;font-size:12px;font-weight:700;cursor:pointer;">Show All</button>
+      </div>
+      <div id="rep-cashiers-list"></div>
+    </div>
+
+    <div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <div class="section-label" id="rep-txs-label" style="margin:0;">Transactions</div>
+        <button id="rep-clear-filters-btn" onclick="clearReportFilters()" style="display:none;background:none;border:none;color:#38bdf8;font-size:12px;font-weight:700;cursor:pointer;">Clear Filters</button>
+      </div>
+      <div id="rep-txs-list"></div>
+    </div>
   </div>
 </div>
 
@@ -1481,7 +1562,7 @@
 <div id="toast"></div>
 
 <script src="vendor/jsQR.js?v=1" defer></script>
-<script src="app.js?v=13"></script>
+<script src="app.js?v=14"></script>
 <script src="scanner.js?v=10"></script>
 </body>
 </html>
