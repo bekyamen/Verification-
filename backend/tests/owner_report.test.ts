@@ -61,7 +61,7 @@ describe('Owner Transaction Report with Per-Cashier Breakdown', () => {
         fullName: 'Abebe Owner',
         role: 'OWNER',
         phone: '+251911000001',
-        isActive: true,
+        lockedUntil: null,
         branchId: 'br-1',
         branch: { name: 'Bole Branch' },
       },
@@ -70,7 +70,7 @@ describe('Owner Transaction Report with Per-Cashier Breakdown', () => {
         fullName: 'Sara Cashier',
         role: 'CASHIER',
         phone: null,
-        isActive: true,
+        lockedUntil: null,
         branchId: 'br-1',
         branch: { name: 'Bole Branch' },
       },
@@ -79,7 +79,7 @@ describe('Owner Transaction Report with Per-Cashier Breakdown', () => {
         fullName: 'Dawit Cashier',
         role: 'CASHIER',
         phone: null,
-        isActive: true,
+        lockedUntil: new Date(Date.now() + 86400000),
         branchId: 'br-2',
         branch: { name: 'Piassa Branch' },
       },
@@ -206,6 +206,7 @@ describe('Owner Transaction Report with Per-Cashier Breakdown', () => {
     const sara = report.cashiers[0];
     assert.equal(sara.cashierId, 'usr-c1');
     assert.equal(sara.fullName, 'Sara Cashier');
+    assert.equal(sara.isActive, true);
     assert.equal(sara.verifiedCount, 2);
     assert.equal(sara.verifiedAmountEtb, 2000);
     assert.equal(sara.duplicateCount, 1);
@@ -213,9 +214,10 @@ describe('Owner Transaction Report with Per-Cashier Breakdown', () => {
     assert.equal(sara.amountSharePct, 80);
     assert.equal(sara.byProvider.length, 2);
 
-    // Zero-activity cashier Dawit should still appear in the cashier breakdown
+    // Zero-activity disabled cashier Dawit should still appear as inactive in the breakdown
     const dawit = report.cashiers.find((c) => c.cashierId === 'usr-c2');
     assert.ok(dawit);
+    assert.equal(dawit.isActive, false);
     assert.equal(dawit.totalRequests, 0);
     assert.equal(dawit.verifiedAmountEtb, 0);
 

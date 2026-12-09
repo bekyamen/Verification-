@@ -200,7 +200,7 @@ export async function getOwnerTransactionReport(
         fullName: true,
         role: true,
         phone: true,
-        isActive: true,
+        lockedUntil: true,
         branchId: true,
         branch: { select: { name: true } },
       },
@@ -307,6 +307,10 @@ export async function getOwnerTransactionReport(
     }
   >();
 
+  const now = new Date();
+  const isUserActive = (u: { lockedUntil?: Date | null } | undefined): boolean =>
+    Boolean(u && (u.lockedUntil === null || u.lockedUntil === undefined || u.lockedUntil <= now));
+
   // Pre-seed org staff members so owners see every cashier (including zero-activity in the window)
   for (const member of orgUsers) {
     if (requestedBranchId !== 'all' && member.branchId && member.branchId !== requestedBranchId) {
@@ -317,7 +321,7 @@ export async function getOwnerTransactionReport(
       fullName: member.fullName,
       role: member.role,
       phone: member.phone ?? null,
-      isActive: member.isActive,
+      isActive: isUserActive(member),
       branchId: member.branchId ?? null,
       branchName: member.branch?.name || (member.branchId ? branchMap.get(member.branchId)?.name : null) || 'Unassigned',
       totalRequests: 0,
@@ -348,7 +352,7 @@ export async function getOwnerTransactionReport(
         fullName: knownUser?.fullName || fallback.name,
         role: knownUser?.role || fallback.role,
         phone: knownUser?.phone ?? null,
-        isActive: knownUser ? knownUser.isActive : false,
+        isActive: isUserActive(knownUser),
         branchId: resolvedBranchId,
         branchName: resolvedBranchName,
         totalRequests: 0,
