@@ -60,6 +60,7 @@ export interface ImageVerificationOptions {
   provider?: string;
   providerHint?: string;
   qrPayload?: string;
+  liveCapture?: boolean;
   onProgress?: (stage: 'reading' | 'checking_bank') => void;
 }
 
@@ -260,7 +261,8 @@ async function handlePayProofVerification(
   onProgress?: (stage: 'reading' | 'checking_bank') => void,
   allowedProviders: PayProofProvider[] = ['TELEBIRR'],
   qrPayload?: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  skipResize = false
 ): Promise<VerificationOutcome | null> {
   if (!process.env.PAYPROOF_SECRET_KEY && !process.env.PAYPROOF_API_KEY) return null;
   try {
@@ -334,6 +336,7 @@ async function handlePayProofVerification(
       allowedProviders,
       expectedProvider: allowedProviders.length === 1 ? allowedProviders[0] : undefined,
       qrPayload,
+      skipResize,
       signal,
       onProgress: onProgress ? (stage: string) => onProgress(stage as any) : undefined,
     });
@@ -656,28 +659,43 @@ async function detectBrandByColor(buffer: Buffer, mimetype: string): Promise<Det
 
     let greenCount = 0;
     let purpleCount = 0;
+    let centerGreen = 0;
+    let centerPurple = 0;
 
-    for (let i = 0; i < data.length; i += info.channels) {
-      const r = data[i];
-      const g = data[i + 1];
-      const b = data[i + 2];
+    for (let y = 0; y < 64; y++) {
+      const inCenterY = y >= 10 && y < 54;
+      for (let x = 0; x < 64; x++) {
+        const idx = (y * 64 + x) * info.channels;
+        const r = data[idx];
+        const g = data[idx + 1];
+        const b = data[idx + 2];
+        const inCenter = inCenterY && x >= 10 && x < 54;
 
-      // Telebirr brand green: g dominates r and b (e.g. #76B82A, #30D158, #82C341)
-      if (g > 100 && g > r * 1.25 && g > b * 1.25) greenCount++;
-      // CBE brand purple/burgundy: r and b dominate g (e.g. #701A75, #8B1D74)
-      if (r > 60 && b > 60 && g < r * 0.75 && g < b * 0.75) purpleCount++;
+        // Telebirr brand green (camera white-balance tolerant)
+        if (g > 90 && g > r * 1.18 && g > b * 1.18) {
+          greenCount++;
+          if (inCenter) centerGreen++;
+        }
+        // CBE brand purple/burgundy
+        if (r > 55 && b > 55 && g < r * 0.78 && g < b * 0.78) {
+          purpleCount++;
+          if (inCenter) centerPurple++;
+        }
+      }
     }
 
-    if (purpleCount > 80 && purpleCount > greenCount * 1.5) return 'CBE';
-    if (greenCount > 60 && greenCount > purpleCount * 1.5) return 'TELEBIRR';
+    if ((purpleCount > 80 || centerPurple > 45) && purpleCount > greenCount * 1.5) return 'CBE';
+    if ((greenCount > 60 || centerGreen > 35) && greenCount > purpleCount * 1.5) return 'TELEBIRR';
   } catch {}
   return 'UNKNOWN';
 }
 
 export async function quickDetectProviderWithQr(
   buffer: Buffer,
-  mimetype: string
-): Promise<{ provider: DetectedProvider; qrPayload?: string }> {
+  mimetype: string,
+  options?: { fastMode?: boolean }
+): Promise<{ provider: DetectedProvider; qrPayload?: string; qrChecked?: boolean }> {
+  const fastMode = Boolean(options?.fastMode);
   if (mimetype === 'application/pdf') {
     try {
       const pdfParse = require('pdf-parse');
@@ -693,18 +711,18 @@ export async function quickDetectProviderWithQr(
   }
 
   // Run fast Sharp color analysis (~5ms) FIRST; skip synchronous full-image jsQR
-  // whenever brand color already identifies Telebirr or CBE (prevents ~1.7s CPU block).
+  // whenever brand color already identifies Telebirr or CBE (prevents CPU block).
   const colorProvider = await detectBrandByColor(buffer, mimetype);
   if (colorProvider === 'TELEBIRR' || colorProvider === 'CBE') {
-    return { provider: colorProvider };
+    return { provider: colorProvider, qrChecked: false };
   }
 
-  const qrPromise = decodeReceiptQr(buffer, mimetype).catch(() => null);
+  const qrPromise = decodeReceiptQr(buffer, mimetype, { fastMode }).catch(() => null);
   let timer: NodeJS.Timeout | undefined;
   const qr = await Promise.race([
     qrPromise,
     new Promise<null>((r) => {
-      timer = setTimeout(() => r(null), 450);
+      timer = setTimeout(() => r(null), fastMode ? 260 : 450);
     }),
   ]).finally(() => {
     if (timer) clearTimeout(timer);
@@ -713,15 +731,15 @@ export async function quickDetectProviderWithQr(
   if (qr) {
     const qrProvider = classifyQrProvider(qr);
     if (qrProvider !== 'UNKNOWN') {
-      return { provider: qrProvider, qrPayload: qr };
+      return { provider: qrProvider, qrPayload: qr, qrChecked: true };
     }
   }
 
   if (colorProvider !== 'UNKNOWN') {
-    return { provider: colorProvider, qrPayload: qr ?? undefined };
+    return { provider: colorProvider, qrPayload: qr ?? undefined, qrChecked: true };
   }
 
-  return { provider: 'UNKNOWN', qrPayload: qr ?? undefined };
+  return { provider: 'UNKNOWN', qrPayload: qr ?? undefined, qrChecked: true };
 }
 
 /**
@@ -1027,13 +1045,16 @@ async function runImageVerificationInner(
   let detectedQrPayload: string | undefined = opts.qrPayload?.trim() || undefined;
   const qrClassified = detectedQrPayload ? classifyQrProvider(detectedQrPayload) : 'UNKNOWN';
   let effectiveProvider = explicitProvider || hintedProvider || (qrClassified !== 'UNKNOWN' ? qrClassified : undefined);
+  const liveCapture = Boolean(opts.liveCapture);
   const t0 = Date.now();
   try { onProgress?.('reading'); } catch {}
 
+  let qrAlreadyChecked = Boolean(detectedQrPayload);
   // ── Skip Detection When Bank Is Already Known (Explicit, Hint, or Client QR) ──
   if (!effectiveProvider) {
-    const detected = await quickDetectProviderWithQr(buffer, mimetype);
+    const detected = await quickDetectProviderWithQr(buffer, mimetype, { fastMode: liveCapture });
     detectedQrPayload = detectedQrPayload || detected.qrPayload;
+    if (detected.qrChecked) qrAlreadyChecked = true;
     if (detected.provider !== 'UNKNOWN') {
       effectiveProvider = detected.provider;
       logger.info(`[image-verify] Quick-detected provider: ${effectiveProvider} in ${Date.now() - t0}ms`);
@@ -1058,7 +1079,9 @@ async function runImageVerificationInner(
         expectedAmount,
         onProgress,
         ['AWASH'],
-        detectedQrPayload
+        detectedQrPayload,
+        undefined,
+        liveCapture
       );
       if (pp && pp.status !== 502 && pp.result?.status !== 'FAILED_UPSTREAM') {
         logger.info(`[perf] path=awash-direct-pp status=${pp.result?.status} total=${Date.now() - t0}ms`);
@@ -1066,11 +1089,15 @@ async function runImageVerificationInner(
       }
     }
     const [qrValue, ocrResult] = await Promise.all([
-      Promise.race([
-        decodeReceiptQr(buffer, mimetype).catch(() => null),
-        new Promise<null>((r) => setTimeout(() => r(null), 1200)),
-      ]),
-      parseFileBuffer(buffer, mimetype).catch(() => null),
+      detectedQrPayload
+        ? Promise.resolve(detectedQrPayload)
+        : qrAlreadyChecked
+        ? Promise.resolve(null)
+        : Promise.race([
+            decodeReceiptQr(buffer, mimetype, { fastMode: liveCapture }).catch(() => null),
+            new Promise<null>((r) => setTimeout(() => r(null), liveCapture ? 320 : 1200)),
+          ]),
+      parseFileBuffer(buffer, mimetype, { fastMode: liveCapture }).catch(() => null),
     ]);
     return verifyAwashImageLocally({
       branchId,
@@ -1097,7 +1124,9 @@ async function runImageVerificationInner(
         expectedAmount,
         onProgress,
         ['DASHEN'],
-        detectedQrPayload
+        detectedQrPayload,
+        undefined,
+        liveCapture
       );
       if (pp && pp.status !== 502 && pp.result?.status !== 'FAILED_UPSTREAM') {
         logger.info(`[perf] path=dashen-direct-pp status=${pp.result?.status} total=${Date.now() - t0}ms`);
@@ -1127,7 +1156,9 @@ async function runImageVerificationInner(
         expectedAmount,
         onProgress,
         ['CBE_BIRR'],
-        detectedQrPayload
+        detectedQrPayload,
+        undefined,
+        liveCapture
       );
       if (pp && pp.status !== 502 && pp.result?.status !== 'FAILED_UPSTREAM') {
         logger.info(`[perf] path=cbebirr-direct-pp status=${pp.result?.status} total=${Date.now() - t0}ms`);
@@ -1147,10 +1178,14 @@ async function runImageVerificationInner(
 
   // ── Fast Path for BOA (100% Independent Local Logic, ZERO PayProof calls) ─────
   if (effectiveProvider === 'BOA') {
-    const qrValue = await Promise.race([
-      decodeReceiptQr(buffer, mimetype).catch(() => null),
-      new Promise<null>((r) => setTimeout(() => r(null), 1200)),
-    ]);
+    const qrValue = detectedQrPayload
+      ? detectedQrPayload
+      : qrAlreadyChecked
+      ? null
+      : await Promise.race([
+          decodeReceiptQr(buffer, mimetype, { fastMode: liveCapture }).catch(() => null),
+          new Promise<null>((r) => setTimeout(() => r(null), liveCapture ? 320 : 1200)),
+        ]);
 
     // If QR already gave us either a decrypted BOA receipt or a full BOA slip URL, verify immediately without starting OCR
     const qrDecoded = qrValue ? tryDecryptBoaQrPayload(qrValue) : null;
@@ -1169,7 +1204,7 @@ async function runImageVerificationInner(
       });
     }
 
-    const ocrResult = await parseFileBuffer(buffer, mimetype).catch(() => null);
+    const ocrResult = await parseFileBuffer(buffer, mimetype, { fastMode: liveCapture }).catch(() => null);
     return verifyBoaImageLocally({
       branchId,
       cashierId,
@@ -1185,13 +1220,21 @@ async function runImageVerificationInner(
 
   // ── Fast Path for CBE (100% Local Logic, ZERO PayProof calls) ────────────────
   if (effectiveProvider === 'CBE') {
-    const fullQrPromise = decodeReceiptQr(buffer, mimetype).catch(() => null);
-    const ocrPromise = parseFileBuffer(buffer, mimetype).catch(() => null);
+    const fullQrPromise = detectedQrPayload
+      ? Promise.resolve(detectedQrPayload)
+      : qrAlreadyChecked
+      ? Promise.resolve(null)
+      : decodeReceiptQr(buffer, mimetype, { fastMode: liveCapture }).catch(() => null);
+    const ocrPromise = parseFileBuffer(buffer, mimetype, { fastMode: liveCapture }).catch(() => null);
 
-    const qrValue = await Promise.race([
-      fullQrPromise,
-      new Promise<null>((r) => setTimeout(() => r(null), 1200)),
-    ]);
+    const qrValue = detectedQrPayload
+      ? detectedQrPayload
+      : qrAlreadyChecked
+      ? null
+      : await Promise.race([
+          fullQrPromise,
+          new Promise<null>((r) => setTimeout(() => r(null), liveCapture ? 320 : 1200)),
+        ]);
 
     const qrNormalized = qrValue ? dissectPayload(qrValue) : null;
     const qrIsCbeToken = !!(
@@ -1316,7 +1359,7 @@ async function runImageVerificationInner(
     const quickCropPromise: Promise<{ txnReference: string | null; amount: number | null; rawText: string } | null> =
       clientTelebirrRef
         ? Promise.resolve({ txnReference: clientTelebirrRef, amount: null, rawText: detectedQrPayload || '' })
-        : extractTelebirrCropReference(buffer, mimetype)
+        : extractTelebirrCropReference(buffer, mimetype, { fastMode: liveCapture })
             .then((res) => {
               quickRefBox.value = res;
               return res;
@@ -1376,7 +1419,7 @@ async function runImageVerificationInner(
           ? (() => {
               ppRawAttempted = true;
               return handlePayProofVerification(
-                buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress, ['TELEBIRR'], detectedQrPayload, ppAbort.signal
+                buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress, ['TELEBIRR'], detectedQrPayload, ppAbort.signal, liveCapture
               ).catch(() => null);
             })()
           : Promise.resolve(null);
@@ -1400,7 +1443,7 @@ async function runImageVerificationInner(
       } else if (hasPP) {
         ppRawAttempted = true;
         const pp = await handlePayProofVerification(
-          buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress, ['TELEBIRR'], detectedQrPayload
+          buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress, ['TELEBIRR'], detectedQrPayload, undefined, liveCapture
         );
         if (pp?.result?.code === 'TIMEOUT') ppTimedOut = true;
         if (pp && isDefinitivePayProofOutcome(pp)) {
@@ -1423,7 +1466,7 @@ async function runImageVerificationInner(
       ppRawAttempted = true;
       const ppAbort = new AbortController();
       const ppPromiseRaw = handlePayProofVerification(
-        buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress, ['TELEBIRR'], detectedQrPayload, ppAbort.signal
+        buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress, ['TELEBIRR'], detectedQrPayload, ppAbort.signal, liveCapture
       ).catch(() => null);
 
       const raceDupFirst = await firstUsable<VerificationOutcome>(
@@ -1469,13 +1512,14 @@ async function runImageVerificationInner(
   const runPayProof = () =>
     ppRawAttempted
       ? Promise.resolve(ppRawFallback)
-      : (ppPromise ??= handlePayProofVerification(buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress, ['TELEBIRR'], detectedQrPayload)
+      : (ppPromise ??= handlePayProofVerification(buffer, mimetype, branchId, cashierId, organizationId, expectedAmount, onProgress, ['TELEBIRR'], detectedQrPayload, undefined, liveCapture)
           .catch(() => null));
   if (hasPP && effectiveProvider === 'TELEBIRR' && !ppRawAttempted) {
     runPayProof();
   }
 
-  // 2. QR and OCR run in parallel (reuse detectedQrPayload or quickRefBox.value if already computed)
+  // 2. QR and OCR run in parallel (reuse detectedQrPayload or skip duplicate QR scan if quickDetect already scanned)
+  const ocrFastMode = liveCapture;
   const ocrPromise = (quickRefBox.value?.txnReference
     ? Promise.resolve({
         provider: 'TELEBIRR' as const,
@@ -1483,14 +1527,21 @@ async function runImageVerificationInner(
         amount: quickRefBox.value.amount,
         rawText: quickRefBox.value.rawText,
       })
-    : parseFileBuffer(buffer, mimetype).catch(() => null));
+    : parseFileBuffer(buffer, mimetype, { fastMode: ocrFastMode }).catch(() => null));
   const fullQrPromise = detectedQrPayload
     ? Promise.resolve(detectedQrPayload)
-    : decodeReceiptQr(buffer, mimetype).catch(() => null);
-  const qrPromise = Promise.race([
-    fullQrPromise,
-    new Promise<null>((r) => setTimeout(() => r(null), 1500)),
-  ]);
+    : qrAlreadyChecked
+    ? Promise.resolve(null)
+    : decodeReceiptQr(buffer, mimetype, { fastMode: liveCapture }).catch(() => null);
+  const qrRaceMs = liveCapture ? 320 : 1200;
+  const qrPromise = detectedQrPayload
+    ? Promise.resolve(detectedQrPayload)
+    : qrAlreadyChecked
+    ? Promise.resolve(null)
+    : Promise.race([
+        fullQrPromise,
+        new Promise<null>((r) => setTimeout(() => r(null), qrRaceMs)),
+      ]);
 
   // 3. First Telebirr reference wins
   const refFromQr = qrPromise.then((q) => {
@@ -1576,7 +1627,7 @@ async function runImageVerificationInner(
   }
 
   // 5. No Telebirr ref found or direct+PayProof didn't resolve: CBE / OCR logic
-  const qrValue = await fullQrPromise;
+  const qrValue = await qrPromise;
   const qrMs = Date.now() - t0;
 
   const qrIsReceiptUrl = !!qrValue && parseReceiptLink(qrValue) !== null;

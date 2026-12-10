@@ -27,6 +27,8 @@
   let _trackCaps = {};
 
   let _capturedBlob = null;
+  let _capturedQrPayload = null;
+  let _capturedProviderHint = null;
   let _previewUrl = null;
   let _isCapturing = false;
   let _isVerifying = false;
@@ -292,6 +294,8 @@
       _previewUrl = null;
     }
     _capturedBlob = null;
+    _capturedQrPayload = null;
+    _capturedProviderHint = null;
 
     const previewImg = el('scanner-preview-img');
     if (previewImg) {
@@ -541,7 +545,6 @@
 
   async function acquireCameraStream(mode) {
     const constraintsList = [
-      { video: { facingMode: { ideal: mode }, width: { ideal: 2560 }, height: { ideal: 1440 } }, audio: false },
       { video: { facingMode: { ideal: mode }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false },
       { video: { facingMode: { ideal: mode }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
       { video: { facingMode: { ideal: mode } }, audio: false },
@@ -992,10 +995,10 @@
       if (_autoCaptureEnabled && now >= _autoCooldownUntil) {
         if (!_autoSharpSince) _autoSharpSince = now;
         const elapsed = now - _autoSharpSince;
-        const progress = Math.min(1, elapsed / 1000);
+        const progress = Math.min(1, elapsed / 650);
         updateAutoRing(progress);
         setQualityFeedback('sharp', 'Sharp — capturing automatically...');
-        if (elapsed >= 1000) {
+        if (elapsed >= 650) {
           _autoSharpSince = 0;
           updateAutoRing(0);
           window.captureScannerPhoto(true);
@@ -1127,7 +1130,64 @@
     safeToast('Tap Take a picture first');
   };
 
-  // ── Instant Capture (Crop to frame, max 1400px wide, JPEG 0.85) ────────────
+  // Fast client-side QR + Brand Color pre-detection (<30ms) so live photo verification skips heavy OCR/detection
+  function detectCapturedReceiptMeta(sourceCanvas) {
+    let qrPayload = null;
+    let providerHint = null;
+    try {
+      const sw = sourceCanvas.width || 0;
+      const sh = sourceCanvas.height || 0;
+      if (sw > 0 && sh > 0) {
+        const scale = Math.min(1, 760 / sw, 1100 / sh);
+        const qw = Math.max(1, Math.round(sw * scale));
+        const qh = Math.max(1, Math.round(sh * scale));
+        const qc = document.createElement('canvas');
+        qc.width = qw;
+        qc.height = qh;
+        const qctx = qc.getContext('2d', { willReadFrequently: true });
+        if (qctx) {
+          qctx.drawImage(sourceCanvas, 0, 0, qw, qh);
+          const imgData = qctx.getImageData(0, 0, qw, qh);
+          if (typeof window.jsQR === 'function') {
+            const code = window.jsQR(imgData.data, qw, qh, { inversionAttempts: 'dontInvert' });
+            if (code && code.data && code.data.trim()) {
+              qrPayload = code.data.trim();
+            } else if (qh > qw) {
+              // Fast bottom-half crop pass with dark-mode inversion fallback (~8ms)
+              const cropY = Math.floor(qh * 0.42);
+              const cropH = qh - cropY;
+              const cropData = qctx.getImageData(0, cropY, qw, cropH);
+              const cropCode = window.jsQR(cropData.data, qw, cropH, { inversionAttempts: 'attemptBoth' });
+              if (cropCode && cropCode.data && cropCode.data.trim()) {
+                qrPayload = cropCode.data.trim();
+              }
+            }
+          }
+          // Sample ~48x48 grid for Telebirr green or CBE purple
+          let greenCount = 0;
+          let purpleCount = 0;
+          const stepX = Math.max(1, Math.floor(qw / 48));
+          const stepY = Math.max(1, Math.floor(qh / 48));
+          const px = imgData.data;
+          for (let y = 0; y < qh; y += stepY) {
+            for (let x = 0; x < qw; x += stepX) {
+              const i = (y * qw + x) * 4;
+              const r = px[i], g = px[i + 1], b = px[i + 2];
+              if (g > 90 && g > r * 1.18 && g > b * 1.18) greenCount++;
+              if (r > 55 && b > 55 && g < r * 0.78 && g < b * 0.78) purpleCount++;
+            }
+          }
+          if (purpleCount > 55 && purpleCount > greenCount * 1.5) providerHint = 'CBE';
+          else if (greenCount > 45 && greenCount > purpleCount * 1.5) providerHint = 'TELEBIRR';
+        }
+        qc.width = 0;
+        qc.height = 0;
+      }
+    } catch (_) {}
+    return { qrPayload, providerHint };
+  }
+
+  // ── Instant Capture (Crop to frame, max 900x1360, JPEG 0.72 for 2-3x faster mobile upload) ──
   window.captureScannerPhoto = async function (fromAuto = false) {
     if (!_cameraReady || _isCapturing || _isVerifying) return;
     const video = el('scanner-video');
@@ -1164,7 +1224,7 @@
         sh: video.videoHeight,
       };
 
-      const downscale = Math.min(1, 1400 / crop.sw, 2600 / crop.sh);
+      const downscale = Math.min(1, 900 / crop.sw, 1360 / crop.sh);
       const targetW = Math.max(1, Math.round(crop.sw * downscale));
       const targetH = Math.max(1, Math.round(crop.sh * downscale));
 
@@ -1178,7 +1238,8 @@
       ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, capCanvas.width, capCanvas.height);
 
-      const blob = await canvasToJpegBlob(capCanvas, 0.85);
+      const meta = detectCapturedReceiptMeta(capCanvas);
+      const blob = await canvasToJpegBlob(capCanvas, 0.72);
       capCanvas.width = 0;
       capCanvas.height = 0;
 
@@ -1190,6 +1251,8 @@
 
       if (_previewUrl) URL.revokeObjectURL(_previewUrl);
       _capturedBlob = blob;
+      _capturedQrPayload = meta.qrPayload;
+      _capturedProviderHint = meta.providerHint;
       _previewUrl = URL.createObjectURL(blob);
 
       const previewImg = el('scanner-preview-img');
@@ -1244,9 +1307,11 @@
     safeToast('Preparing photo…');
 
     try {
-      const compressed = await compressImageFile(file, 1400, 0.85, 2600);
+      const compressed = await compressImageFile(file, 960, 0.72, 1440);
       if (_previewUrl) URL.revokeObjectURL(_previewUrl);
       _capturedBlob = compressed;
+      _capturedQrPayload = null;
+      _capturedProviderHint = null;
       _previewUrl = URL.createObjectURL(compressed);
 
       const previewImg = el('scanner-preview-img');
@@ -1258,7 +1323,23 @@
     }
   };
 
-  // ── Verify Captured Photo (Step-by-Step + Anti-Double-Tap + Immediate Cleanup)
+  function isFastDirectQrPayload(qr) {
+    if (!qr || typeof qr !== 'string') return false;
+    return /apps\.cbe\.com\.et|awashpay\.awashbank\.com|cs\.bankofabyssinia\.com/i.test(qr);
+  }
+
+  function isDefinitiveVerifyStatus(status) {
+    return (
+      status === 'VERIFIED' ||
+      status === 'FLAGGED_DUPLICATE' ||
+      status === 'AMOUNT_MISMATCH' ||
+      status === 'ACCOUNT_NOT_REGISTERED' ||
+      status === 'WRONG_RECEIVER' ||
+      status === 'QUOTA_EXCEEDED'
+    );
+  }
+
+  // ── Verify Captured Photo (QR URL Short-Circuit + Streamed Image Verification)
   window.verifyScannerPhoto = async function () {
     if (_isVerifying) return;
     if (!_capturedBlob) {
@@ -1280,11 +1361,50 @@
     setScannerStep('verifying');
     setVerifyingStage('reading');
 
-    const fd = new FormData();
-    fd.append('receipt', _capturedBlob, 'receipt.jpg');
+    const capturedBlob = _capturedBlob;
+    const capturedQr = _capturedQrPayload;
+    const capturedHint = _capturedProviderHint;
 
-    // Clear photo from UI & memory immediately after packaging into FormData
+    // Clear photo from UI & memory immediately after grabbing refs
     clearCapturedPhoto();
+
+    let finalStatus = 0;
+    let finalData = null;
+
+    // Fast Track (~1.5-2.5s): if client QR already decoded a direct CBE/Awash/BOA URL, verify in 200-byte JSON
+    if (isFastDirectQrPayload(capturedQr)) {
+      try {
+        setVerifyingStage('checking_bank');
+        const urlHeaders = { 'Content-Type': 'application/json' };
+        const token = getToken();
+        if (token) urlHeaders['Authorization'] = `Bearer ${token}`;
+        const urlRes = await fetch('/api/verify/url', {
+          method: 'POST',
+          headers: urlHeaders,
+          body: JSON.stringify({ receiptUrl: capturedQr }),
+        });
+        const urlData = await urlRes.json().catch(() => null);
+        if (urlData && isDefinitiveVerifyStatus(urlData.status)) {
+          setVerifyingStage('done');
+          await new Promise((r) => setTimeout(r, 50));
+          window.closeCameraScanner();
+          if (typeof renderVerifyResult === 'function') renderVerifyResult(urlData);
+          _isVerifying = false;
+          if (verifyBtn) verifyBtn.disabled = false;
+          if (retakeBtn) retakeBtn.disabled = false;
+          return;
+        }
+      } catch (_) {
+        // Fall through seamlessly to full image verification
+      }
+      setVerifyingStage('reading');
+    }
+
+    const fd = new FormData();
+    fd.append('receipt', capturedBlob, 'receipt.jpg');
+    fd.append('liveCapture', '1');
+    if (capturedQr) fd.append('qrPayload', capturedQr);
+    if (capturedHint) fd.append('providerHint', capturedHint);
 
     // Gentle UI progression fallback in case a proxy buffers small stream chunks
     let stageReachedBank = false;
@@ -1292,10 +1412,7 @@
       if (!stageReachedBank && _isVerifying) {
         setVerifyingStage('checking_bank');
       }
-    }, 1800);
-
-    let finalStatus = 0;
-    let finalData = null;
+    }, 900);
 
     try {
       const headers = { Accept: 'application/x-ndjson' };
@@ -1358,7 +1475,7 @@
       }
 
       setVerifyingStage('done');
-      await new Promise((r) => setTimeout(r, 180));
+      await new Promise((r) => setTimeout(r, 50));
 
       window.closeCameraScanner();
 

@@ -107,7 +107,10 @@ export const verifyImagePayload = async (req: AuthenticatedRequest, res: Respons
     }
     const rawProvider = req.body.provider || req.query.provider;
     const provider = rawProvider ? String(rawProvider).trim().toUpperCase() : undefined;
+    const rawHint = req.body.providerHint;
+    const providerHint = rawHint ? String(rawHint).trim().toUpperCase() : undefined;
     const qrPayload = req.body.qrPayload ? String(req.body.qrPayload).trim() : undefined;
+    const liveCapture = req.body.liveCapture === '1' || req.body.liveCapture === 'true';
 
     if (wantsStream) {
       res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
@@ -128,7 +131,9 @@ export const verifyImagePayload = async (req: AuthenticatedRequest, res: Respons
       idempotencyKey: getIdempotencyKey(req),
       expectedAmount,
       provider,
+      providerHint,
       qrPayload,
+      liveCapture,
       onProgress: wantsStream ? (stage) => sendStreamEvent({ stage }) : undefined,
     });
 
@@ -561,6 +566,7 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
     }
 
     const qrPayload = req.body.qrPayload ? String(req.body.qrPayload).trim() : undefined;
+    const liveCapture = req.body.liveCapture === '1' || req.body.liveCapture === 'true';
     let outcome: Awaited<ReturnType<typeof verifyReceiptWithPayProof>>;
     try {
       outcome = await verifyReceiptWithPayProof(
@@ -573,12 +579,14 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
           allowedProviders,
           expectedProvider: allowedProviders.length === 1 ? allowedProviders[0] : undefined,
           qrPayload,
+          skipResize: liveCapture && (req.file.mimetype === 'image/jpeg' || req.file.mimetype === 'image/jpg'),
           onProgress: wantsStream ? (stage) => sendStreamEvent({ stage }) : undefined,
         }
       );
 
       const canFallbackToLocalTelebirrOcr =
         allowedProviders.includes('TELEBIRR') &&
+        outcome.code !== 'TIMEOUT' &&
         outcome.code !== 'UNSUPPORTED_BANK' &&
         outcome.code !== 'RECEIPT_TOO_OLD' &&
         outcome.code !== 'SUBSCRIPTION_EXPIRED' &&
@@ -586,8 +594,10 @@ export const verifyReceiptPayProof = async (req: AuthenticatedRequest, res: Resp
 
       if (canFallbackToLocalTelebirrOcr) {
         const [qrVal, ocrVal] = await Promise.all([
-          decodeReceiptQr(req.file.buffer, req.file.mimetype || 'image/jpeg').catch(() => null),
-          parseFileBuffer(req.file.buffer, req.file.mimetype || 'image/jpeg').catch(() => null),
+          qrPayload
+            ? Promise.resolve(qrPayload)
+            : decodeReceiptQr(req.file.buffer, req.file.mimetype || 'image/jpeg').catch(() => null),
+          parseFileBuffer(req.file.buffer, req.file.mimetype || 'image/jpeg', { fastMode: liveCapture }).catch(() => null),
         ]);
 
         const qrNorm = qrVal ? dissectPayload(qrVal) : null;

@@ -347,6 +347,7 @@ interface PreprocessOptions {
   targetWidth: number;
   upscaleMinWidth?: number;
   contrastBoost?: boolean;
+  skipSharpen?: boolean;
   binarize?: boolean;
 }
 
@@ -399,7 +400,9 @@ async function preprocessImage(buf: Buffer, targetWidthOrOpts: number | Preproce
     pipeline = pipeline.normalize();
 
     if (opts.contrastBoost) {
-      pipeline = pipeline.linear(1.35, -35).sharpen({ sigma: 0.85 });
+      pipeline = opts.skipSharpen
+        ? pipeline.linear(1.35, -35)
+        : pipeline.linear(1.35, -35).sharpen({ sigma: 0.85 });
     }
 
     if (opts.binarize) {
@@ -441,7 +444,11 @@ function mergeParsedCandidates(primary: ExtractedReceiptData, secondary: Extract
   };
 }
 
-export const parseFileBuffer = async (fileBuffer: Buffer, mimetype: string): Promise<ExtractedReceiptData> => {
+export const parseFileBuffer = async (
+  fileBuffer: Buffer,
+  mimetype: string,
+  options?: { fastMode?: boolean }
+): Promise<ExtractedReceiptData> => {
   if (mimetype === 'application/pdf') {
     try {
       const pdfData = await pdfParse(fileBuffer);
@@ -454,19 +461,25 @@ export const parseFileBuffer = async (fileBuffer: Buffer, mimetype: string): Pro
     }
   }
 
+  const fastMode = Boolean(options?.fastMode);
+
   // Multi-tier Image OCR
   try {
-    // Tier 1: Preserve native resolution up to 1400px (avoid upscaling ringing unless image is tiny <420px)
-    const tier1Buf = await preprocessImage(fileBuffer, { targetWidth: 1400, upscaleMinWidth: 420 });
+    // Tier 1: Preserve legibility with smaller frame in fastMode for live camera captures (~840px)
+    const tier1Buf = await preprocessImage(fileBuffer, {
+      targetWidth: fastMode ? 840 : 1400,
+      upscaleMinWidth: 420,
+    });
     const text1 = await runOcrJob(tier1Buf);
     let parsed = parseRawText(text1);
 
-    // Tier 2: Upscaled (1600px) contrast-boosted pass if reference or provider is still missing
-    if (!parsed.txnReference || parsed.provider === 'UNKNOWN') {
+    // Tier 2: Contrast-boosted pass if reference is still missing (or provider missing in non-fastMode)
+    if (!parsed.txnReference || (!fastMode && parsed.provider === 'UNKNOWN')) {
       const tier2Buf = await preprocessImage(fileBuffer, {
-        targetWidth: 1600,
-        upscaleMinWidth: 1200,
+        targetWidth: fastMode ? 920 : 1600,
+        upscaleMinWidth: fastMode ? 760 : 1200,
         contrastBoost: true,
+        skipSharpen: fastMode,
       });
       const text2 = await runOcrJob(tier2Buf);
       if (text2 && text2.trim().length > 0) {
@@ -477,8 +490,8 @@ export const parseFileBuffer = async (fileBuffer: Buffer, mimetype: string): Pro
       }
     }
 
-    // Tier 3: Binarized pass for low-contrast / stylized receipt banners when reference is still missing
-    if (!parsed.txnReference) {
+    // Tier 3: Binarized pass for low-contrast screenshots (skipped in fastMode to keep live photos under 4-6s)
+    if (!fastMode && !parsed.txnReference) {
       const tier3Buf = await preprocessImage(fileBuffer, {
         targetWidth: 1600,
         upscaleMinWidth: 1200,
@@ -511,7 +524,8 @@ export const parseFileBuffer = async (fileBuffer: Buffer, mimetype: string): Pro
  */
 export const extractTelebirrCropReference = async (
   fileBuffer: Buffer,
-  mimetype: string
+  mimetype: string,
+  options?: { fastMode?: boolean }
 ): Promise<{ txnReference: string | null; amount: number | null; rawText: string } | null> => {
   if (mimetype === 'application/pdf') {
     try {
@@ -532,6 +546,8 @@ export const extractTelebirrCropReference = async (
     const sharpMod = require('sharp');
     const sharpFn: (input: Buffer, options?: any) => any = sharpMod.default ?? sharpMod;
 
+    const fastMode = Boolean(options?.fastMode);
+    const targetW = fastMode ? 840 : 1100;
     const base = sharpFn(fileBuffer, { failOn: 'none' }).rotate().flatten({ background: '#ffffff' });
     const meta = await base.metadata().catch(() => null);
     const w = meta?.width || 0;
@@ -544,10 +560,14 @@ export const extractTelebirrCropReference = async (
       work = work.extract({ left: 0, top, width: w, height: cropHeight });
     }
 
-    const croppedBuf = await preprocessImage(await work.toBuffer(), {
-      targetWidth: 1100,
-      upscaleMinWidth: 420,
-    });
+    // Single Sharp pipeline (avoid double encode/decode roundtrip)
+    const croppedBuf = await work
+      .resize({ width: w > 0 && w < 420 ? 420 : targetW, withoutEnlargement: w >= 420 })
+      .grayscale()
+      .normalize()
+      .png({ compressionLevel: 1 })
+      .toBuffer();
+
     const text = await runOcrJob(croppedBuf);
     if (!text || !text.trim()) return null;
 
