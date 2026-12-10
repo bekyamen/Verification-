@@ -95,7 +95,7 @@ process.on('SIGINT', () => {
 });
 
 server = app.listen(port, () => {
-  console.log(`CheckFlow ET Backend Engine running on port ${port}`);
+  console.log(`Paycheck Backend Engine running on port ${port}`);
   // Also listen on unix socket for local testing
   try {
     const fs = require('fs');
@@ -104,7 +104,7 @@ server = app.listen(port, () => {
       fs.unlinkSync(socketPath);
     }
     app.listen(socketPath, () => {
-      console.log(`CheckFlow ET Backend also listening on ${socketPath}`);
+      console.log(`Paycheck Backend also listening on ${socketPath}`);
     });
   } catch (err: any) {
     console.warn(`Could not bind unix socket: ${err.message}`);

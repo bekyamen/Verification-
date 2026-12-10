@@ -1,4 +1,4 @@
-/* ── CheckFlow ET — Fullscreen Live Receipt Scanner ───────────────────────────
+/* ── Paycheck — Fullscreen Live Receipt Scanner ───────────────────────────────
  * Works on Android Chrome/Telegram WebView and iOS Safari/Telegram WKWebView.
  * Vanilla ES6+, zero external packages.
  */

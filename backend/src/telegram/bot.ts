@@ -1,5 +1,5 @@
 /**
- * bot.ts — CheckFlow ET Telegram Bot
+ * bot.ts — Paycheck Telegram Bot
  *
  * Integrates receipt verification directly into Telegram for all business owners & cashiers.
  *
@@ -156,18 +156,18 @@ async function resolveUserContext(fromId: number | undefined): Promise<TelegramU
 async function sendRegisterPrompt(ctx: Context, bot: Bot): Promise<void> {
   const miniAppUrl = await getMiniAppOpenUrl(bot);
   const message =
-    `👋 *Welcome to CheckFlow ET\\!*\n\n` +
+    `👋 *Welcome to Paycheck\\!*\n\n` +
     `Your Telegram account is not connected to a business yet\\.\n\n` +
     `Tap the button below to *register your business* or *sign in* with your existing account\\. Once signed in, you can verify receipts instantly right here in Telegram\\!`;
 
   if (miniAppUrl) {
-    const keyboard = new InlineKeyboard().webApp('📲 Open CheckFlow App', miniAppUrl);
+    const keyboard = new InlineKeyboard().webApp('📲 Open Paycheck App', miniAppUrl);
     await ctx.reply(message, { parse_mode: 'MarkdownV2', reply_markup: keyboard });
   } else {
     await ctx.reply(
-      `👋 *Welcome to CheckFlow ET\\!*\n\n` +
+      `👋 *Welcome to Paycheck\\!*\n\n` +
       `Your Telegram account is not connected to a business yet\\.\n\n` +
-      `Please open the CheckFlow Mini App to register your business or sign in with your cashier credentials\\.`,
+      `Please open the Paycheck Mini App to register your business or sign in with your cashier credentials\\.`,
       { parse_mode: 'MarkdownV2' }
     );
   }
@@ -455,13 +455,13 @@ export function createBot(): Bot {
     const fromId = ctx.from?.id;
     const userCtx = await resolveUserContext(fromId);
     const miniAppUrl = await getMiniAppOpenUrl(bot);
-    const keyboard = miniAppUrl ? new InlineKeyboard().webApp('📲 Open CheckFlow App', miniAppUrl) : undefined;
+    const keyboard = miniAppUrl ? new InlineKeyboard().webApp('📲 Open Paycheck App', miniAppUrl) : undefined;
 
     if (userCtx) {
       const firstName = userCtx.fullName.split(' ')[0];
       const roleLabel = userCtx.isAdmin ? '👑 Business Admin' : '👤 Staff Cashier';
       await ctx.reply(
-        `👋 *Welcome back, ${escMd(firstName)}\\!*\n\n` +
+        `👋 *Welcome back to Paycheck, ${escMd(firstName)}\\!*\n\n` +
         `🏢 *Business:* ${escMd(userCtx.organizationName)}\n` +
         `📍 *Branch:* ${escMd(userCtx.branchName || 'Not set')}\n` +
         `👔 *Role:* ${roleLabel}\n\n` +
@@ -487,10 +487,10 @@ export function createBot(): Bot {
     const fromId = ctx.from?.id;
     const userCtx = await resolveUserContext(fromId);
     const miniAppUrl = await getMiniAppOpenUrl(bot);
-    const keyboard = miniAppUrl ? new InlineKeyboard().webApp('📲 Open CheckFlow App', miniAppUrl) : undefined;
+    const keyboard = miniAppUrl ? new InlineKeyboard().webApp('📲 Open Paycheck App', miniAppUrl) : undefined;
 
     await ctx.reply(
-      `*CheckFlow ET Bot — Commands*\n\n` +
+      `*Paycheck Bot — Commands*\n\n` +
       `*Verification*\n` +
       `/start — Welcome message & account status\n` +
       `/help — Show this help message\n` +
@@ -530,8 +530,8 @@ export function createBot(): Bot {
     const totalAccounts = await prisma.bankSettlementAccount.count({ where: { isActive: true } }).catch(() => 0);
 
     let msg =
-      `✅ *CheckFlow ET Bot Status*\n\n` +
-      `🤖 *Bot:* @${escMd(_botUsername || 'CheckFlow')}\n` +
+      `✅ *Paycheck Bot Status*\n\n` +
+      `🤖 *Bot:* @${escMd(_botUsername || 'Paycheck')}\n` +
       `🌐 *Architecture:* Multi\\-tenant \\(Automatic business matching\\)\n` +
       `🏢 *Connected Businesses:* ${totalOrgs}\n` +
       `👥 *Registered Users:* ${totalUsers}\n` +
@@ -549,7 +549,7 @@ export function createBot(): Bot {
     }
 
     const miniAppUrl = await getMiniAppOpenUrl(bot);
-    const keyboard = (!userCtx && miniAppUrl) ? new InlineKeyboard().webApp('📲 Open CheckFlow App', miniAppUrl) : undefined;
+    const keyboard = (!userCtx && miniAppUrl) ? new InlineKeyboard().webApp('📲 Open Paycheck App', miniAppUrl) : undefined;
 
     await ctx.reply(msg, { parse_mode: 'MarkdownV2', reply_markup: keyboard });
   });

@@ -18,7 +18,7 @@ export const generateDailyExcelReport = async (branchId: string, startDate: Date
   });
 
   const workbook = new exceljs.Workbook();
-  workbook.creator = 'CheckFlow ET Backend';
+  workbook.creator = 'Paycheck Backend';
   
   const sheet = workbook.addWorksheet('Reconciliation Ledger');
 
@@ -74,7 +74,7 @@ export const generateDailyExcelReport = async (branchId: string, startDate: Date
   );
   res.setHeader(
     'Content-Disposition',
-    `attachment; filename=CheckFlow_Ledger_${new Date().toISOString().split('T')[0]}.xlsx`
+    `attachment; filename=Paycheck_Ledger_${new Date().toISOString().split('T')[0]}.xlsx`
   );
 
   await workbook.xlsx.write(res);

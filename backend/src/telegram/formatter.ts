@@ -401,7 +401,7 @@ export function formatVerificationResult({ httpStatus, result }: FormatOptions):
         `📅 ${esc(gregStr)}\n` +
         (ethStr ? `   \\(${esc(ethStr)}\\)\n` : '') +
         (relStr ? `   ${esc(relStr)}\n` : '') +
-        `\n_⚠ Duplicate blocked by CheckFlow ET_`
+        `\n_⚠ Duplicate blocked by Paycheck_`
       );
     }
 
@@ -417,7 +417,7 @@ export function formatVerificationResult({ httpStatus, result }: FormatOptions):
         `💰 Actual paid: *${esc(amount)}*\n` +
         (expected ? `💵 Expected: *${esc(expected)}*\n` : '') +
         (result.shortfall != null ? `⚠️ Shortfall / የጎደለ: *${esc(fmtAmount(result.shortfall))}*\n` : '') +
-        `\n_⚠ Mismatch recorded by CheckFlow ET_`
+        `\n_⚠ Mismatch recorded by Paycheck_`
       );
 
     case 'INVALID_RECEIPT': {

@@ -1,4 +1,4 @@
-/* ── CheckFlow ET Mini App — app.js ─────────────────────────────────────────
+/* ── Paycheck Mini App — app.js ───────────────────────────────────────────────
  * Vanilla JS, no build step required.
  * All API calls go through /api/* (same origin).
  */

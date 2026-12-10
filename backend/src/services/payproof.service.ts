@@ -634,7 +634,7 @@ export function validateAndParsePayProofData(
 
   if (statusUpper === 'FAILED' && isUpstreamReceiptVerified) {
     logger.info(
-      `[PayProof] Upstream ${detectedProvider} portal confirmed payment. Proceeding with tenant business matching in CheckFlow ET...`
+      `[PayProof] Upstream ${detectedProvider} portal confirmed payment. Proceeding with tenant business matching in Paycheck...`
     );
   }
 
