@@ -110,8 +110,7 @@ function extractProviderFromCaption(caption?: string | null): string | undefined
 }
 
 const SUPPORTED_PROVIDERS = [
-  'CBE', 'TELEBIRR', 'DASHEN', 'AWASH', 'BOA',
-  'ZEMEN', 'CBE_BIRR', 'MPESA', 'SIINQEE',
+  'CBE', 'TELEBIRR', 'DASHEN', 'AWASH', 'BOA', 'CBE_BIRR',
 ] as const;
 
 type Provider = typeof SUPPORTED_PROVIDERS[number];
@@ -526,7 +525,7 @@ export function createBot(): Bot {
       `• \`/manual TELEBIRR DKC72WKDPF 500\`\n` +
       `• \`/manual AWASH 260811134936338 1000\`\n\n` +
       `*🏦 Supported Providers*\n` +
-      `CBE · Telebirr · Awash Bank · BOA · Dashen · CBE Birr · Zemen · M\\-Pesa · Siinqee\n\n` +
+      `CBE · Telebirr · Awash Bank · BOA · Dashen · CBE Birr\n\n` +
       (userCtx?.isAdmin
         ? `💡 _Tip: Tap_ *Open Paycheck App* _below to view Transaction Reports, Per\\-Cashier Breakdown, Cashiers, and Branches\\._`
         : `💡 _Tip: Tap_ *Open Paycheck App* _below for camera scanning and verification history\\._`),
