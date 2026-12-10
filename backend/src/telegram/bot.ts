@@ -460,21 +460,29 @@ export function createBot(): Bot {
     if (userCtx) {
       const firstName = userCtx.fullName.split(' ')[0];
       const roleLabel = userCtx.isAdmin ? '👑 Business Admin' : '👤 Staff Cashier';
+      const branchDisplay = userCtx.branchName || 'Not assigned';
       await ctx.reply(
         `👋 *Welcome back to Paycheck, ${escMd(firstName)}\\!*\n\n` +
-        `🏢 *Business:* ${escMd(userCtx.organizationName)}\n` +
-        `📍 *Branch:* ${escMd(userCtx.branchName || 'Not set')}\n` +
+        `🏢 *Account:* ${escMd(userCtx.organizationName)}\n` +
+        `📍 *Branch:* ${escMd(branchDisplay)}\n` +
         `👔 *Role:* ${roleLabel}\n\n` +
-        `You are ready to verify receipts\\! Send me:\n` +
-        `📸 A *photo* of a CBE or Telebirr receipt\n` +
-        `📄 A *PDF* document\n` +
-        `🔗 A *CBE, Telebirr, or Awash \\(beta\\) receipt link* or *transaction reference*\n` +
-        `⌨️ Or use /manual for manual verification\\.\n\n` +
-        `ደረሰኞችን ለማረጋገጥ ፎቶ፣ PDF ወይም የCBE / Telebirr / Awash \\(beta\\) ሊንክ ይላኩ።\n\n` +
+        `*⚡ Instant Receipt Verification*\n` +
+        `Send any payment proof right here to verify:\n` +
+        `📸 *Photo / Screenshot* — Receipt image\n` +
+        `📄 *PDF Document* — Bank PDF receipt\n` +
+        `💬 *SMS / Link* — Payment SMS or receipt URL\n` +
+        `⌨️ *Manual Check* — Type /manual\n\n` +
+        `_ደረሰኝ ለማረጋገጥ ፎቶ፣ PDF ወይም የክፍያ SMS / ሊንክ እዚህ ይላኩ።_\n\n` +
         (userCtx.isAdmin
-          ? `*Admin commands:*\n📋 /accounts — List receiving accounts\n➕ /addaccount — Register new receiving account\n\n`
-          : '') +
-        `Type /help to see all commands\\.`,
+          ? `*🛠 Admin Tools*\n` +
+            `📋 /accounts — Receiving bank accounts\n` +
+            `➕ /addaccount — Add a receiving account\n` +
+            `📊 /plan — Check balance & quota\n` +
+            `_Open the Paycheck App below for Transaction Reports & Cashier Breakdown\\._\n\n`
+          : `*💎 Plan & Language*\n` +
+            `📊 /plan — Remaining verifications\n` +
+            `🌐 /lang — Change reply language\n\n`) +
+        `_Need help? Type /help anytime\\._`,
         { parse_mode: 'MarkdownV2', reply_markup: keyboard }
       );
     } else {
@@ -490,32 +498,38 @@ export function createBot(): Bot {
     const keyboard = miniAppUrl ? new InlineKeyboard().webApp('📲 Open Paycheck App', miniAppUrl) : undefined;
 
     await ctx.reply(
-      `*Paycheck Bot — Commands*\n\n` +
-      `*Verification*\n` +
-      `/start — Welcome message & account status\n` +
-      `/help — Show this help message\n` +
-      `/status — Show system and session status\n` +
-      `/manual — Manual verification entry\n\n` +
-      `*Plans & Usage*\n` +
-      `/plan — Check verifications left & reset date\n` +
-      `/buy — View plans & top\\-up packs\n` +
-      `/pay — Submit CBE or Telebirr payment reference\n` +
-      `/lang — Switch language \\(en / am / both\\)\n\n` +
+      `📘 *Paycheck Bot — Quick Guide*\n` +
+      `_Fast Ethiopian payment verification in Telegram\\._\n\n` +
+      `*⚡ How to Verify*\n` +
+      `Send a *receipt photo*, *PDF*, *bank SMS*, or *receipt link* directly in this chat\\.\n\n` +
+      `*📌 General Commands*\n` +
+      `• /start — Welcome & active account summary\n` +
+      `• /manual — Guided manual receipt check\n` +
+      `• /status — System & connection status\n` +
+      `• /help — Show this guide\n\n` +
+      `*💎 Plans & Preferences*\n` +
+      `• /plan — Verifications left & reset date\n` +
+      `• /buy — Upgrade plan or buy top\\-up packs\n` +
+      `• /pay — Submit plan payment reference\n` +
+      `• /lang — Switch language \\(en / am / both\\)\n\n` +
       (userCtx?.isAdmin
-        ? `*Admin Management*\n` +
-          `/accounts — List registered receiving accounts\n` +
-          `/addaccount — Register a new receiving account \\(guided\\)\n` +
-          `/cancel — Cancel an in\\-progress wizard\n\n`
+        ? `*🛠 Admin Management*\n` +
+          `• /accounts — List receiving accounts\n` +
+          `• /addaccount — Register a bank account\n` +
+          `• /cancel — Cancel an active wizard\n\n`
         : '') +
-      `*Manual entry format:*\n` +
-      `\`/manual PROVIDER TXN\\_REF \\[AMOUNT\\]\`\n\n` +
-      `Examples:\n` +
-      `\`/manual CBE FT26300XXXXXX\`\n` +
-      `\`/manual CBE FT26300XXXXXX 1500\`\n` +
-      `\`/manual TELEBIRR SB9876543210 500\`\n` +
-      `\`/manual AWASH https://awashpay.awashbank.com:8225/-2KG6ZBSP3M-5J17WH 100000\`\n\n` +
-      `*Supported providers:*\n` +
-      `\`CBE · TELEBIRR · AWASH \\(beta\\) · DASHEN · BOA · ZEMEN · CBE\\_BIRR · MPESA · SIINQEE\``,
+      `*⌨️ Manual Entry Format*\n` +
+      `\`/manual PROVIDER TXN_REF [AMOUNT]\`\n\n` +
+      `*Examples:*\n` +
+      `• \`/manual CBE FT26300XXXXXX\`\n` +
+      `• \`/manual CBE FT26300XXXXXX 1500\`\n` +
+      `• \`/manual TELEBIRR DKC72WKDPF 500\`\n` +
+      `• \`/manual AWASH 260811134936338 1000\`\n\n` +
+      `*🏦 Supported Providers*\n` +
+      `CBE · Telebirr · Awash Bank · BOA · Dashen · CBE Birr · Zemen · M\\-Pesa · Siinqee\n\n` +
+      (userCtx?.isAdmin
+        ? `💡 _Tip: Tap_ *Open Paycheck App* _below to view Transaction Reports, Per\\-Cashier Breakdown, Cashiers, and Branches\\._`
+        : `💡 _Tip: Tap_ *Open Paycheck App* _below for camera scanning and verification history\\._`),
       { parse_mode: 'MarkdownV2', reply_markup: keyboard }
     );
   });
